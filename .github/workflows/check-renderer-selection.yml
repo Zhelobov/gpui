@@ -1,0 +1,41 @@
+name: Check WGPU and text layout on Linux
+on:
+  push:
+    branches: [checks/renderer-and-selection]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      SELECTION: 2ddf4d71162ad235a48440d0d7f1d17552e92bf9
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          ref: c34843789af8442541255c67972a88561427366f
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the Linux runner
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          git fetch --no-tags --depth=1 https://github.com/Zhelobov/gpui.git "$SELECTION"
+      - name: Check WGPU bindings with software Vulkan
+        run: |
+          git rev-parse HEAD
+          cargo test --locked -p gpui_renderer_wgpu --lib wgpu_renderer::tests:: -- --test-threads=1
+      - name: Check layout and selection on the separate text change
+        if: success() || failure()
+        run: |
+          git switch --detach "$SELECTION"
+          git rev-parse HEAD
+          cargo test --locked -p gpui --lib text_system::line_layout::tests:: -- --test-threads=1
