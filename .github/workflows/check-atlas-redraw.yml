@@ -1,0 +1,99 @@
+name: Compare window redraw and image page turnover
+on:
+  push:
+    branches: [checks/atlas-draw-cost]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 43
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the Linux runner and verify the feature graph
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          git rev-parse HEAD
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          cargo tree --locked -p gpui_platform --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/deps"
+          if grep 'feature "test-support"' "$RUNNER_TEMP/deps"; then exit 1; fi
+          lscpu | head -23
+          git show 20b00899baee365f48aa4fad948b957145f14ba6:crates/gpui/src/window/image_atlas.rs > "$RUNNER_TEMP/control.rs"
+      - name: Build both versions with the same redraw and scrolling benchmark
+        run: |
+          file=crates/gpui/src/window/image_atlas.rs
+          cp "$RUNNER_TEMP/control.rs" "$file"
+          for variant in A B; do
+            if [[ "$variant" == B ]]; then
+              git restore --source HEAD --worktree -- "$file"
+            fi
+            cargo bench --locked -p gpui_platform --features bench-support --bench atlas_cleanup --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
+            binary=$(jq -r 'select(.target.name=="atlas_cleanup" and .executable!=null) | .executable' "$RUNNER_TEMP/build")
+            cp "$binary" "$RUNNER_TEMP/$variant"
+            sha256sum "$RUNNER_TEMP/$variant"
+          done
+          git diff --exit-code
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1; fi
+      - name: Smoke and quick checks on software Vulkan
+        run: |
+          for variant in A B; do
+            timeout -k 5s 160s "$RUNNER_TEMP/$variant" --test
+            timeout -k 5s 180s "$RUNNER_TEMP/$variant" --bench --noplot --quick 'atlas_cleanup_(scroll|redraw)'
+          done
+      - name: Compare four pairs on the same host
+        run: |
+          for i in 1 2 3 4; do
+            if (( i % 2 )); then order="A B"; else order="B A"; fi
+            for variant in $order; do
+              tag="run-$i-$variant"
+              /usr/bin/time -f %M -o "$RUNNER_TEMP/$tag.peak" timeout -k 5s 180s "$RUNNER_TEMP/$variant" --bench --noplot --warm-up-time 0.35 --measurement-time 1.6 --sample-size 20 --nresamples 5000 --save-baseline "$tag" 'atlas_cleanup_(scroll|redraw)' > "$RUNNER_TEMP/$tag.log" 2>&1 || { tail -26 "$RUNNER_TEMP/$tag.log"; exit 1; }
+              echo "$tag"
+              grep -E '^  allocated bytes per iteration|^  allocations per iteration|^GPUI bench report' "$RUNNER_TEMP/$tag.log"
+            done
+          done
+          python3 - <<'PY'
+          import re,json,math,os
+          from pathlib import Path
+          from statistics import median
+          root=Path('target/criterion')
+          out=Path(os.environ['RUNNER_TEMP'])
+          labels=['run-%s-%s'%(i,j) for i in range(1,5) for j in ('A','B')]
+          def metric(log, key):
+              n,unit = re.search('  '+key+r' per iteration: median ([0-9.]+) ([KMG]?)',log).groups()
+              return float(n)*{'K':1000,'M':1e6,'G':1e9,'':1}[unit]
+          def examine(label,case):
+              s=json.loads((root/case/label/'sample.json').read_text())
+              t=sorted(y/x/1e6 for x,y in zip(s['iters'],s['times']))
+              assert len(t)==20
+              record=(out/(label+'.log')).read_text(encoding='utf-8').split('GPUI bench report (all observed iterations): '+case)[1].split('Benchmarking')[0]
+              return median(t), t[math.ceil(0.95*len(t))-1], metric(record,'allocated bytes'),metric(record,'allocations'),
+          def pairwise(values):
+              a=median(values[0::2]);b=median(values[1::2]);return f'{a:.4f} to {b:.4f} ({(b/a-1)*100:+.2f}%)'
+          for case in ['atlas_cleanup_redraw/images/100','atlas_cleanup_redraw/images/10000','atlas_cleanup_scroll/images/10000']:
+              v=list(zip(*(examine(l,case) for l in labels)))
+              print(case,*(pairwise(x) for x in v), 'p95 wins',sum(a>b for a,b in zip(v[1][::2],v[1][1::2])),[round(f,3) for f in v[1]])
+          print('peak KiB',pairwise([int((out/(label+'.peak')).read_text().strip()) for label in labels]))
+          PY
+      - name: Check image eviction and reuse in Release
+        if: success() || failure()
+        run: |
+          git diff --exit-code
+          cargo test --locked --release -p gpui --lib window::image_atlas::tests:: -- --test-threads=1
