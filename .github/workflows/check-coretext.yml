@@ -7,7 +7,7 @@ permissions:
 jobs:
   text:
     if: github.repository == 'Zhelobov/gpui'
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 40
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-          ref: 5793ec3f9ef12feba077b9fecf32a601cd930c47
+          ref: b99d0390f8f3cd945dbcfb37c8385b3c46454804
       - name: Check host and Rust
         run: |
           sw_vers
@@ -31,14 +31,14 @@ jobs:
       - name: Check that the regression test catches splitting a combining sequence
         run: |
           file=crates/gpui/src/text_system/line_layout.rs
-          test "$(grep -cF 'index = previous.unwrap_or(0);' "$file")" -eq 1
-          sed -i '' 's/index = previous.unwrap_or(0);/index = glyph.index;/' "$file"
+          test "$(grep -cF 'if ascii || at(&mut graphemes, index) {' "$file")" -eq 1
+          sed -i '' 's/if ascii || at(&mut graphemes, index) {/if ascii || at(\&mut graphemes, index) || index == 3 {/' "$file"
           if cargo test --locked -p gpui --features gpui_platform/runtime_shaders --lib ordered_wrap_plans_only_break_at_shaped_graphemes -- --test-threads=1 > "$RUNNER_TEMP/negative.log" 2>&1; then
             echo "Expected the test to detect the incorrect split"
             exit 1
           fi
           tail -30 "$RUNNER_TEMP/negative.log"
           grep -F 'ordered_wrap_plans_only_break_at_shaped_graphemes ... FAILED' "$RUNNER_TEMP/negative.log"
-          grep -F 'assertion `left == right` failed' "$RUNNER_TEMP/negative.log"
+          grep -F 'plan mismatch at glyph' "$RUNNER_TEMP/negative.log"
           git restore -- "$file"
           git diff --exit-code
