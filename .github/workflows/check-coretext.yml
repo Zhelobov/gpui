@@ -16,23 +16,29 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-          ref: 6b4cf94e7665aaf00cd1b356ec49b8632a48258f
+          ref: 4f5072436107ae37adf3acbf2f4f8cdce7b3e017
       - name: Check host and Rust
         run: |
           sw_vers
           uname -m
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
-      - name: Check replay and layout caching on macOS
+      - name: Check wrapping and Core Text
         run: |
           git rev-parse HEAD
           cargo test --locked -p gpui --features gpui_platform/runtime_shaders --lib text_system::line_layout::tests -- --test-threads=1
           cargo test --locked -p gpui_platform --features test-support,runtime_shaders --test text_system -- --test-threads=1
-      - name: Check visual caret placement on macOS
-        if: success() || failure()
+      - name: Check that the regression test catches splitting a combining sequence
         run: |
-          git fetch --no-tags --depth=1 https://github.com/Zhelobov/gpui.git ffa8743a94ef188422a2e896cd05228f0de504aa
-          git switch --detach ffa8743a94ef188422a2e896cd05228f0de504aa
-          git rev-parse HEAD
-          cargo test --locked -p gpui --features gpui_platform/runtime_shaders --lib text_system::line_layout::tests -- --test-threads=1
-          cargo test --locked -p gpui_platform --features test-support,runtime_shaders --test text_system -- --test-threads=1
+          file=crates/gpui/src/text_system/line_layout.rs
+          test "$(grep -cF 'index = previous.unwrap_or(0);' "$file")" -eq 1
+          sed -i '' 's/index = previous.unwrap_or(0);/index = glyph.index;/' "$file"
+          if cargo test --locked -p gpui --features gpui_platform/runtime_shaders --lib ordered_wrap_plans_only_break_at_shaped_graphemes -- --test-threads=1 > "$RUNNER_TEMP/negative.log" 2>&1; then
+            echo "Expected the test to detect the incorrect split"
+            exit 1
+          fi
+          tail -30 "$RUNNER_TEMP/negative.log"
+          grep -F 'ordered_wrap_plans_only_break_at_shaped_graphemes ... FAILED' "$RUNNER_TEMP/negative.log"
+          grep -F 'assertion `left == right` failed' "$RUNNER_TEMP/negative.log"
+          git restore -- "$file"
+          git diff --exit-code
