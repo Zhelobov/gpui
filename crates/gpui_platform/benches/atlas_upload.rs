@@ -1,4 +1,4 @@
-use std::{borrow::Cow, hint::black_box, rc::Rc, time::Duration};
+use std::{borrow::Cow, cell::RefCell, hint::black_box, rc::Rc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use bench_metrics::MetricReport;
@@ -10,13 +10,15 @@ use gpui::{
     ScaledPixels, Scene, SharedString, Size, TransformationMatrix, size,
 };
 
+const BATCHES_PER_READBACK: u64 = 32;
+
 struct Entry {
     key: AtlasKey,
     bytes: Vec<u8>,
 }
 
 struct Fixture {
-    renderer: Box<dyn PlatformHeadlessRenderer>,
+    renderer: RefCell<Box<dyn PlatformHeadlessRenderer>>,
     atlas: Rc<dyn PlatformAtlas>,
     dimensions: Size<DevicePixels>,
     seed: Entry,
@@ -57,10 +59,13 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
                     format!("{width}x{height}_{count}"),
                 );
                 group.bench_function(id, |bencher| {
-                    let mut iterations = 0;
+                    let mut iterations = 0u64;
                     report.discard_pending();
                     bencher.iter_batched_ref(
                         || {
+                            if iterations > 0 && iterations.is_multiple_of(BATCHES_PER_READBACK) {
+                                fixture.drain_uploads();
+                            }
                             iterations += 1;
                             fixture.prepare(misses).expect("prepare atlas batch")
                         },
@@ -68,15 +73,7 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
                         BatchSize::PerIteration,
                     );
                     report.record_sample(iterations * count as u64);
-                    if !cfg!(target_os = "macos") {
-                        fixture
-                            .renderer
-                            .render_scene_to_image(
-                                &Scene::default(),
-                                size(DevicePixels(1), DevicePixels(1)),
-                            )
-                            .expect("drain queued atlas uploads");
-                    }
+                    fixture.drain_uploads();
                 });
                 eprintln!("{mode}_{format}/{width}x{height}: secondary metrics per atlas lookup");
                 report.print("  ");
@@ -92,7 +89,7 @@ impl Fixture {
             .context("this platform has no headless renderer")?;
         let atlas = renderer.sprite_atlas();
         Ok(Self {
-            renderer,
+            renderer: RefCell::new(renderer),
             atlas,
             dimensions,
             seed: make_entry(kind, dimensions, count),
@@ -100,6 +97,15 @@ impl Fixture {
                 .map(|index| make_entry(kind, dimensions, index))
                 .collect(),
         })
+    }
+
+    fn drain_uploads(&self) {
+        if !cfg!(target_os = "macos") {
+            self.renderer
+                .borrow_mut()
+                .render_scene_to_image(&Scene::default(), size(DevicePixels(1), DevicePixels(1)))
+                .expect("drain queued atlas uploads");
+        }
     }
 
     fn insert(&self, entry: &Entry, builder_calls: &mut usize) -> Result<AtlasTile> {
@@ -154,6 +160,7 @@ impl Fixture {
             .context("missing alpha ramp")?;
         let image = self
             .renderer
+            .get_mut()
             .render_scene_to_image(&tile_scene(tile), dimensions)?;
         self.atlas.remove(&key);
         assert_eq!(image.pixels().len(), levels.len());
@@ -178,6 +185,7 @@ impl Fixture {
             let scene = tile_scene(tile);
             let image = self
                 .renderer
+                .get_mut()
                 .render_scene_to_image(&scene, self.dimensions)?;
             match tile.texture_id.kind {
                 AtlasTextureKind::Monochrome => assert!(image.pixels().iter().copied().eq(
