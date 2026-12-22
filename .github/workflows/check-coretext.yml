@@ -1,0 +1,36 @@
+name: Core Text regression checks
+on:
+  push:
+    branches: [checks/coretext-layout]
+permissions:
+  contents: read
+jobs:
+  text:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          ref: ae25d55a89258059acb061b6ad9a5f788d79d7b8
+      - name: Check host and Rust
+        run: |
+          sw_vers
+          uname -m
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+      - name: Check newly added fallback fonts on Core Text
+        run: |
+          git rev-parse HEAD
+          cargo test --locked -p gpui_platform --features test-support,runtime_shaders --test text_system -- --test-threads=1
+      - name: Check cached text and wrap widths on Core Text
+        if: success() || failure()
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/Zhelobov/gpui.git a16311236f4bfbc10ae0bf2278007d159bb94992
+          git switch --detach a16311236f4bfbc10ae0bf2278007d159bb94992
+          git rev-parse HEAD
+          cargo test --locked -p gpui_platform --features test-support,runtime_shaders --test text_system -- --test-threads=1
