@@ -16,21 +16,23 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-          ref: ae25d55a89258059acb061b6ad9a5f788d79d7b8
+          ref: 6b4cf94e7665aaf00cd1b356ec49b8632a48258f
       - name: Check host and Rust
         run: |
           sw_vers
           uname -m
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
-      - name: Check newly added fallback fonts on Core Text
+      - name: Check replay and layout caching on macOS
         run: |
           git rev-parse HEAD
+          cargo test --locked -p gpui --features gpui_platform/runtime_shaders --lib text_system::line_layout::tests -- --test-threads=1
           cargo test --locked -p gpui_platform --features test-support,runtime_shaders --test text_system -- --test-threads=1
-      - name: Check cached text and wrap widths on Core Text
+      - name: Check visual caret placement on macOS
         if: success() || failure()
         run: |
-          git fetch --no-tags --depth=1 https://github.com/Zhelobov/gpui.git a16311236f4bfbc10ae0bf2278007d159bb94992
-          git switch --detach a16311236f4bfbc10ae0bf2278007d159bb94992
+          git fetch --no-tags --depth=1 https://github.com/Zhelobov/gpui.git ffa8743a94ef188422a2e896cd05228f0de504aa
+          git switch --detach ffa8743a94ef188422a2e896cd05228f0de504aa
           git rev-parse HEAD
+          cargo test --locked -p gpui --features gpui_platform/runtime_shaders --lib text_system::line_layout::tests -- --test-threads=1
           cargo test --locked -p gpui_platform --features test-support,runtime_shaders --test text_system -- --test-threads=1
