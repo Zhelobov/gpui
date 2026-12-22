@@ -19,15 +19,13 @@ jobs:
       CARGO_BUILD_JOBS: '3'
       CARGO_INCREMENTAL: '0'
       RUSTUP_TOOLCHAIN: '1.100.0'
-      BEFORE_UPLOAD: a2fe33010518a6687964741b59b01c0fad2b2627
-      AFTER_UPLOAD: 5aaa517b1f20703967ebe24f69baa7b6be7781cc
-      BEFORE_PAGE: 4f87503c8ccc6981dd6fc9413efdb2612f0b6bd2
-      AFTER_PAGE: 7d22f6dfeb24b1ec22f892d7f57ea4f4d7fa68e3
+      BASE: 10c1208a57339b7e2a652ae50678b49b91094063
+      CANDIDATE: 2596facf46e65534f5d1ea4a0225dc49a2bf564e
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-          ref: 7d22f6dfeb24b1ec22f892d7f57ea4f4d7fa68e3
+          ref: 2596facf46e65534f5d1ea4a0225dc49a2bf564e
       - uses: ./.github/actions/linux-deps
       - name: Check host and revisions
         run: |
@@ -38,13 +36,15 @@ jobs:
           lscpu | grep 'Model name'
           mkdir -m 700 "$RUNNER_TEMP/xdg"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
-          git fetch --no-tags --depth=1 https://github.com/Zhelobov/gpui.git "$BEFORE_UPLOAD" "$AFTER_UPLOAD" "$BEFORE_PAGE"
-      - name: Build unchanged atlas_churn on both sides of each change
+          git fetch --no-tags --depth=1 https://github.com/Zhelobov/gpui.git "$BASE"
+      - name: Build both versions with the same mixed upload benchmark
         run: |
           set -euo pipefail
-          for rev in "$BEFORE_UPLOAD" "$AFTER_UPLOAD" "$BEFORE_PAGE" "$AFTER_PAGE"; do
+          for rev in "$BASE" "$CANDIDATE"; do
+            git restore --worktree -- crates/gpui_renderer_wgpu/benches/atlas_churn.rs
             git switch --detach "$rev"
             git rev-parse HEAD
+            git restore --source="$CANDIDATE" --worktree -- crates/gpui_renderer_wgpu/benches/atlas_churn.rs
             sha256sum crates/gpui_renderer_wgpu/benches/atlas_churn.rs
             cargo tree --locked -p gpui_renderer_wgpu --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/deps"
             if grep 'feature "test-support"' "$RUNNER_TEMP/deps"; then exit 1; fi
@@ -60,15 +60,15 @@ jobs:
             echo "$1 $2"
             /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$2"
           }
-          for rev in "$BEFORE_UPLOAD" "$AFTER_UPLOAD" "$BEFORE_PAGE" "$AFTER_PAGE"; do
+          for rev in "$BASE" "$CANDIDATE"; do
             run_atlas smoke "$rev"
             run_atlas pilot "$rev"
           done
           for pair in 1 2 3 4; do
             if [ $((pair % 2)) -eq 1 ]; then
-              set -- "$BEFORE_UPLOAD" "$AFTER_UPLOAD" "$BEFORE_PAGE" "$AFTER_PAGE"
+              set -- "$BASE" "$CANDIDATE"
             else
-              set -- "$AFTER_PAGE" "$BEFORE_PAGE" "$AFTER_UPLOAD" "$BEFORE_UPLOAD"
+              set -- "$CANDIDATE" "$BASE"
             fi
             for rev in "$@"; do
               run_atlas "pair-$pair" "$rev"
@@ -76,4 +76,6 @@ jobs:
           done
       - name: Check atlas allocation, eviction and pixel edges
         run: |
+          git switch --detach "$CANDIDATE"
+          git diff --exit-code
           cargo test --release --locked -p gpui_renderer_wgpu --lib atlas -- --test-threads=1
