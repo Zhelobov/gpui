@@ -1,0 +1,46 @@
+name: Check image tile ownership on Linux
+on:
+  push:
+    branches: [checks/atlas-owners]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the Linux runner and verify the feature graph
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          git rev-parse HEAD
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          cargo tree --locked -p gpui_platform --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/deps"
+          if grep 'feature "test-support"' "$RUNNER_TEMP/deps"; then exit 1; fi
+      - name: Build the release atlas benchmark
+        run: |
+          cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
+          binary=$(jq -r 'select(.target.name=="atlas_upload" and .executable!=null) | .executable' "$RUNNER_TEMP/build")
+          echo "ATLAS_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Smoke all upload and cleanup cases with software Vulkan
+        run: timeout -k 5s 240s "$ATLAS_BINARY" --test
+      - name: Check image eviction, SVG raster lifetime and paint replay
+        if: success() || failure()
+        run: cargo test --locked --release -p gpui --lib window::image_atlas::tests:: -- --test-threads=1

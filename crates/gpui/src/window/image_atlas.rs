@@ -5,7 +5,11 @@ use crate::{
 };
 use anyhow::Result;
 use gpui_util::{ResultExt, collections::FxHashMap};
-use std::{borrow::Cow, collections::hash_map::Entry, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::hash_map::Entry,
+    sync::{Arc, Weak},
+};
 
 pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
@@ -58,11 +62,22 @@ struct InactiveTextureGroup {
     inactive_keys: Vec<ImageTileKey>,
 }
 
+struct ImageOwner {
+    image: Weak<RenderImage>,
+    tiles: usize,
+}
+
+impl ImageOwner {
+    fn is_dropped(&self) -> bool {
+        self.image.strong_count() == 0
+    }
+}
+
 pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
-    live_images: FxHashMap<ImageId, std::sync::Weak<RenderImage>>,
+    live_images: FxHashMap<ImageId, ImageOwner>,
 }
 
 impl WindowImageAtlasCache {
@@ -92,14 +107,21 @@ impl WindowImageAtlasCache {
         } else {
             tile_bytes
         };
-        self.live_images
-            .entry(data.id)
-            .or_insert_with(|| Arc::downgrade(data));
         let frame_count = data.frame_count();
         let entry = self.resident_tiles.entry(key);
         let drop_requested = match &entry {
             Entry::Occupied(entry) => entry.get().drop_requested,
-            Entry::Vacant(_) => false,
+            Entry::Vacant(_) => {
+                let owner = self
+                    .live_images
+                    .entry(data.id)
+                    .or_insert_with(|| ImageOwner {
+                        image: Arc::downgrade(data),
+                        tiles: 0,
+                    });
+                owner.tiles += 1;
+                false
+            }
         };
         entry.insert_entry(ResidentImageTile {
             params,
@@ -124,7 +146,7 @@ impl WindowImageAtlasCache {
             .log_err()
             .flatten();
         if tile.is_none() {
-            self.resident_tiles.remove(&key);
+            self.remove_tile(key);
         }
         Some((key, params, tile?))
     }
@@ -147,12 +169,12 @@ impl WindowImageAtlasCache {
                     tile.drop_requested = true;
                 }
             } else {
-                self.resident_tiles.remove(&key);
+                self.remove_tile(key);
                 sprite_atlas.remove(&AtlasKey::from(params));
             }
         }
         if data.svg.is_some() {
-            self.resident_tiles.retain(|key, tile| {
+            self.retain_tiles(sprite_atlas, |key, tile, _| {
                 if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
                     return true;
                 }
@@ -160,11 +182,9 @@ impl WindowImageAtlasCache {
                     tile.drop_requested = true;
                     return true;
                 }
-                sprite_atlas.remove(&AtlasKey::from(tile.params));
                 false
             });
         }
-        self.prune_dead_live_images();
     }
 
     pub(super) fn finish_frame(
@@ -184,17 +204,15 @@ impl WindowImageAtlasCache {
             }
         }
 
-        let live_images = &self.live_images;
         let mut has_inactive = false;
-        self.resident_tiles.retain(|key, tile| {
+        self.retain_tiles(sprite_atlas, |key, tile, live_images| {
             if tile.last_used_frame == current_frame {
                 return true;
             }
-            let image_dropped = live_images
-                .get(&key.image_id())
-                .is_some_and(|weak| weak.strong_count() == 0);
-            if tile.drop_requested || tile.animation_over_budget || image_dropped {
-                sprite_atlas.remove(&AtlasKey::from(tile.params));
+            if tile.drop_requested
+                || tile.animation_over_budget
+                || live_images[&key.image_id()].is_dropped()
+            {
                 return false;
             }
             has_inactive = true;
@@ -243,7 +261,7 @@ impl WindowImageAtlasCache {
                         break;
                     }
                     for key in keys {
-                        if let Some(tile) = self.resident_tiles.remove(&key) {
+                        if let Some(tile) = self.remove_tile(key) {
                             sprite_atlas.remove(&AtlasKey::from(tile.params));
                         }
                     }
@@ -251,8 +269,6 @@ impl WindowImageAtlasCache {
                 }
             }
         }
-
-        self.prune_dead_live_images();
     }
 
     fn reap_dropped_images(
@@ -261,35 +277,49 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
-        if !self
-            .live_images
-            .values()
-            .any(|weak| weak.strong_count() == 0)
-        {
+        if !self.live_images.values().any(ImageOwner::is_dropped) {
             return;
         }
-        let live_images = &self.live_images;
-        self.resident_tiles.retain(|key, tile| {
-            let image_dropped = live_images
-                .get(&key.image_id())
-                .is_some_and(|weak| weak.strong_count() == 0);
-            if !image_dropped
+        self.retain_tiles(sprite_atlas, |key, _, live_images| {
+            !live_images[&key.image_id()].is_dropped()
                 || rendered_painted.contains(key)
                 || records.contains_painted_image(*key)
-            {
+        });
+    }
+
+    fn remove_tile(&mut self, key: ImageTileKey) -> Option<ResidentImageTile> {
+        let tile = self.resident_tiles.remove(&key)?;
+        Self::release_owner(&mut self.live_images, key);
+        Some(tile)
+    }
+
+    fn retain_tiles(
+        &mut self,
+        sprite_atlas: &dyn PlatformAtlas,
+        mut keep: impl FnMut(
+            &ImageTileKey,
+            &mut ResidentImageTile,
+            &FxHashMap<ImageId, ImageOwner>,
+        ) -> bool,
+    ) {
+        self.resident_tiles.retain(|key, tile| {
+            if keep(key, tile, &self.live_images) {
                 return true;
             }
+            Self::release_owner(&mut self.live_images, *key);
             sprite_atlas.remove(&AtlasKey::from(tile.params));
             false
         });
-        self.prune_dead_live_images();
     }
 
-    fn prune_dead_live_images(&mut self) {
-        let resident_tiles = &self.resident_tiles;
-        self.live_images.retain(|image_id, weak| {
-            weak.strong_count() > 0 || resident_tiles.keys().any(|key| key.image_id() == *image_id)
-        });
+    fn release_owner(images: &mut FxHashMap<ImageId, ImageOwner>, key: ImageTileKey) {
+        let Entry::Occupied(mut entry) = images.entry(key.image_id()) else {
+            unreachable!("resident image tile without an owner");
+        };
+        entry.get_mut().tiles -= 1;
+        if entry.get().tiles == 0 {
+            entry.remove();
+        }
     }
 }
 
@@ -521,6 +551,15 @@ mod tests {
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 2)));
+        assert_eq!(Arc::weak_count(&animation), 1);
+        cx.update(|window, _| window.drop_image(animation.clone()).unwrap());
+        assert_eq!(Arc::weak_count(&animation), 1);
+        view.update(cx, |view, cx| {
+            view.image = None;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(Arc::weak_count(&animation), 0);
     }
 
     #[gpui::test]
@@ -558,6 +597,7 @@ mod tests {
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_c.id, 0)));
+        assert_eq!(Arc::weak_count(&image_a), 0);
     }
 
     #[gpui::test]
@@ -665,6 +705,7 @@ mod tests {
             window.draw(cx).clear(cx);
             assert!(!window.has_image_atlas_entry(&image));
         });
+        assert_eq!(Arc::weak_count(&image), 0);
     }
 
     #[gpui::test]
@@ -1110,6 +1151,7 @@ mod tests {
             cx.update(|window, _| {
                 assert_eq!(window.has_image_atlas_entry(&image), !clipped);
                 assert_eq!(window.rendered_frame.painted_images.is_empty(), clipped);
+                assert_eq!(Arc::weak_count(&image), usize::from(!clipped));
             });
         }
     }
