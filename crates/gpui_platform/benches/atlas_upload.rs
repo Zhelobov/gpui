@@ -4,8 +4,8 @@ use anyhow::{Context as _, Result};
 use bench_metrics::MetricReport;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use gpui::{
-    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, BenchMeasurement, Bounds, ContentMask,
-    Corners, DevicePixels, Hsla, ImageId, MonochromeSprite, PaddedBool32, PlatformAtlas,
+    AtlasKey, AtlasTextureKind, AtlasTile, BenchMeasurement, Bounds, ContentMask, Corners,
+    DevicePixels, Hsla, ImageId, MonochromeSprite, PaddedBool32, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, RenderImageParams, RenderSvgParams,
     ScaledPixels, Scene, SharedString, Size, TransformationMatrix, size,
 };
@@ -25,7 +25,6 @@ struct Fixture {
 
 struct Batch<'a> {
     fixture: &'a Fixture,
-    texture_id: AtlasTextureId,
     misses: bool,
     builder_calls: usize,
     tiles: Vec<AtlasTile>,
@@ -121,18 +120,16 @@ impl Fixture {
         }
         self.atlas.remove(&self.seed.key);
         let mut builder_calls = 0;
-        let seed = self.insert(&self.seed, &mut builder_calls)?;
+        self.insert(&self.seed, &mut builder_calls)?;
         assert_eq!(builder_calls, 1);
         if !misses {
             for entry in &self.entries {
-                let tile = self.insert(entry, &mut builder_calls)?;
-                assert_eq!(tile.texture_id, seed.texture_id);
+                self.insert(entry, &mut builder_calls)?;
             }
             assert_eq!(builder_calls, self.entries.len() + 1);
         }
         Ok(Batch {
             fixture: self,
-            texture_id: seed.texture_id,
             misses,
             builder_calls: 0,
             tiles: Vec::with_capacity(self.entries.len()),
@@ -218,9 +215,15 @@ impl Drop for Batch<'_> {
         let count = self.fixture.entries.len();
         assert_eq!(self.tiles.len(), count);
         assert_eq!(self.builder_calls, if self.misses { count } else { 0 });
-        for tile in &self.tiles {
-            assert_eq!(tile.texture_id, self.texture_id);
+        for (entry, tile) in self.fixture.entries.iter().zip(&self.tiles) {
+            assert_eq!(tile.texture_id.kind, entry.key.texture_kind());
             assert_eq!(tile.bounds.size, self.fixture.dimensions);
+            let cached = self
+                .fixture
+                .atlas
+                .get_or_insert_with(entry.key.clone(), &mut || Ok(None))
+                .expect("look up uploaded tile");
+            assert_eq!(cached, Some(*tile));
         }
     }
 }
