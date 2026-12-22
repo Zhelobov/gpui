@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-          ref: 4f5072436107ae37adf3acbf2f4f8cdce7b3e017
+          ref: 5793ec3f9ef12feba077b9fecf32a601cd930c47
       - name: Check host and Rust
         run: |
           sw_vers
