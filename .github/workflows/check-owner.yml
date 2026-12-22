@@ -43,4 +43,5 @@ jobs:
         run: timeout -k 5s 240s "$ATLAS_BINARY" --test
       - name: Check image eviction, SVG raster lifetime and paint replay
         if: success() || failure()
-        run: cargo test --locked --release -p gpui --lib window::image_atlas::tests:: -- --test-threads=1
+        run: |
+          cargo test --locked --release -p gpui --lib window::image_atlas::tests:: -- --test-threads=1
