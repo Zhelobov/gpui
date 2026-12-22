@@ -36,12 +36,12 @@ jobs:
           if grep 'feature "test-support"' "$RUNNER_TEMP/deps"; then exit 1; fi
       - name: Build the release atlas benchmark
         run: |
-          cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
-          binary=$(jq -r 'select(.target.name=="atlas_upload" and .executable!=null) | .executable' "$RUNNER_TEMP/build")
+          cargo bench --locked -p gpui_platform --features bench-support --bench atlas_cleanup --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
+          binary=$(jq -r 'select(.target.name=="atlas_cleanup" and .executable!=null) | .executable' "$RUNNER_TEMP/build")
           echo "ATLAS_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Smoke all upload and cleanup cases with software Vulkan
+      - name: Smoke app updates after scrolling on software Vulkan
         run: timeout -k 5s 240s "$ATLAS_BINARY" --test
-      - name: Check image eviction, SVG raster lifetime and paint replay
+      - name: Check image eviction, SVG raster lifetime and paint replay with Release tests
         if: success() || failure()
         run: |
           cargo test --locked --release -p gpui --lib window::image_atlas::tests:: -- --test-threads=1
