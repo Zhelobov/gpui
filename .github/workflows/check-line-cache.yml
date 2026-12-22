@@ -1,0 +1,52 @@
+name: Check layout cache ownership
+on:
+  push:
+    branches: [checks/line-cache]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, macos-26-intel]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+      - name: Identify the target and toolchain
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then sw_vers; fi
+          uname -sm
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          git rev-parse HEAD
+      - name: Check line layout and cached view replay
+        shell: bash
+        run: |
+          opts=()
+          if [[ "$RUNNER_OS" == macOS ]]; then opts=(--features gpui_platform/runtime_shaders); fi
+          cargo test --locked -p gpui "${opts[@]}" --lib -- text_system::line_layout::tests cached_view --test-threads=1
+      - name: Check the real text backend
+        shell: bash
+        run: |
+          features=test-support
+          if [[ "$RUNNER_OS" == macOS ]]; then features=test-support,runtime_shaders; fi
+          cargo test --locked -p gpui_platform --features "$features" --test text_system -- --test-threads=1
+      - name: Verify that both regressions are detected without replaying the use
+        if: runner.os == 'Linux'
+        run: |
+          file=crates/gpui/src/text_system/line_layout.rs
+          sed -i '/fn reuse(&mut self, range: Range<usize>)/,/^    }$/ { /key.used.store(true, Ordering::Relaxed);/d; }' "$file"
+          if cargo test --locked -p gpui --lib replay_ -- --test-threads=1 > "$RUNNER_TEMP/negative.log" 2>&1; then exit 1; fi
+          grep -F 'replay_marks_the_stored_key_after_replacement ... FAILED' "$RUNNER_TEMP/negative.log"
+          grep -F 'replay_keeps_only_the_requested_wrapped_layouts_and_their_shapes ... FAILED' "$RUNNER_TEMP/negative.log"
