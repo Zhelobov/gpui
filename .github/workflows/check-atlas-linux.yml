@@ -1,0 +1,79 @@
+name: Check Linux atlas uploads
+on:
+  push:
+    branches: [checks/wgpu-atlas-linux]
+permissions:
+  contents: read
+jobs:
+  atlas:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      BEFORE_UPLOAD: a2fe33010518a6687964741b59b01c0fad2b2627
+      AFTER_UPLOAD: 5aaa517b1f20703967ebe24f69baa7b6be7781cc
+      BEFORE_PAGE: 4f87503c8ccc6981dd6fc9413efdb2612f0b6bd2
+      AFTER_PAGE: 7d22f6dfeb24b1ec22f892d7f57ea4f4d7fa68e3
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          ref: 7d22f6dfeb24b1ec22f892d7f57ea4f4d7fa68e3
+      - uses: ./.github/actions/linux-deps
+      - name: Check host and revisions
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          git fetch --no-tags --depth=1 https://github.com/Zhelobov/gpui.git "$BEFORE_UPLOAD" "$AFTER_UPLOAD" "$BEFORE_PAGE"
+      - name: Build unchanged atlas_churn on both sides of each change
+        run: |
+          set -euo pipefail
+          for rev in "$BEFORE_UPLOAD" "$AFTER_UPLOAD" "$BEFORE_PAGE" "$AFTER_PAGE"; do
+            git switch --detach "$rev"
+            git rev-parse HEAD
+            sha256sum crates/gpui_renderer_wgpu/benches/atlas_churn.rs
+            cargo tree --locked -p gpui_renderer_wgpu --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/deps"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/deps"; then exit 1; fi
+            cargo bench --locked -p gpui_renderer_wgpu --features bench-support --bench atlas_churn --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
+            binary=$(jq -r 'select(.target.name=="atlas_churn" and .executable!=null) | .executable' "$RUNNER_TEMP/build")
+            cp "$binary" "$RUNNER_TEMP/$rev"
+            sha256sum "$RUNNER_TEMP/$rev"
+          done
+      - name: Smoke, pilot and alternating runs
+        run: |
+          set -euo pipefail
+          run_atlas() {
+            echo "$1 $2"
+            /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$2"
+          }
+          for rev in "$BEFORE_UPLOAD" "$AFTER_UPLOAD" "$BEFORE_PAGE" "$AFTER_PAGE"; do
+            run_atlas smoke "$rev"
+            run_atlas pilot "$rev"
+          done
+          for pair in 1 2 3 4; do
+            if [ $((pair % 2)) -eq 1 ]; then
+              set -- "$BEFORE_UPLOAD" "$AFTER_UPLOAD" "$BEFORE_PAGE" "$AFTER_PAGE"
+            else
+              set -- "$AFTER_PAGE" "$BEFORE_PAGE" "$AFTER_UPLOAD" "$BEFORE_UPLOAD"
+            fi
+            for rev in "$@"; do
+              run_atlas "pair-$pair" "$rev"
+            done
+          done
+      - name: Check atlas allocation, eviction and pixel edges
+        run: |
+          cargo test --release --locked -p gpui_renderer_wgpu --lib atlas -- --test-threads=1
