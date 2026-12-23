@@ -933,7 +933,79 @@ fn insert_lines(scene: &mut Scene, lines: usize) {
     }
 }
 
+fn mixed_lines(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("Primitives/rows");
+    for (name, rows, cols) in [("avatars", 100usize, 22usize), ("emoji", 32, 80)] {
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(name, |bencher| {
+            let mut scene = Scene::default();
+            let mask = scene_content_mask().scale(1.);
+            let paint = |scene: &mut Scene| {
+                scene.clear();
+                for row in 0..rows {
+                    let x = if cols > 32 {
+                        0.
+                    } else {
+                        (row % 2) as f32 * 256.
+                    };
+                    let y = if cols > 32 {
+                        row as f32 * 20.
+                    } else {
+                        (row / 2) as f32 * 20.
+                    };
+                    scene.push_layer();
+                    for i in 0..cols {
+                        let mut tile = glyph_tile(row * cols + i);
+                        tile.texture_id.index = 0;
+                        let bounds = Bounds::new(
+                            point(px(x + 0.25 + i as f32 * 8.), px(y + 0.5)),
+                            size(px(8.), px(15.)),
+                        )
+                        .scale(1.);
+                        if i == 0 || (name == "emoji" && i % 10 == 0) {
+                            tile.texture_id.kind = AtlasTextureKind::Polychrome;
+                            scene.insert_primitive(gpui::PolychromeSprite {
+                                order: 0,
+                                corner_curve: Default::default(),
+                                pad: 0,
+                                tile,
+                                grayscale: false.into(),
+                                opacity: 0.87,
+                                bounds,
+                                content_mask: mask,
+                                corner_radii: Corners::default(),
+                            });
+                        } else {
+                            scene.insert_primitive(gpui::MonochromeSprite {
+                                order: 0,
+                                animation: gpui::SpriteAnimationId::NONE,
+                                tile,
+                                bounds,
+                                content_mask: mask,
+                                color: gpui::white(),
+                                transformation: TransformationMatrix::unit(),
+                            });
+                        }
+                    }
+                    scene.pop_layer();
+                }
+                scene.finish();
+                std::hint::black_box(&*scene);
+            };
+            paint(&mut scene);
+            assert_eq!(
+                scene.monochrome_sprites.len() + scene.polychrome_sprites.len(),
+                rows * cols
+            );
+            report.iter(bencher, || paint(&mut scene));
+        });
+        report.print("  ");
+    }
+    group.finish();
+}
+
 fn text_lines(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    mixed_lines(criterion);
     let mut group = criterion.benchmark_group("Primitives/lines");
     for lines in [4, 32, 64] {
         let report = bench_metrics::MetricReport::new();
