@@ -1,0 +1,119 @@
+name: Verify rounded panels on Metal and compare nested group draws
+on:
+  push:
+    branches: [checks/rounded-cover-metal]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            if ! xcodebuild -downloadComponent MetalToolchain || ! xcrun metal --version; then
+              flags="--features gpui_renderer_metal/runtime_shaders"
+            fi
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+      - name: Build both versions from the same sources except scene culling
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene.rs
+          git log --oneline -3
+          git restore --source=HEAD~2 --worktree -- "$src"
+          for v in A B; do
+            if [[ "$v" == B ]];then git restore --worktree -- "$src";fi
+            shasum -a 256 "$src" startup/src/main.rs
+            cargo build --manifest-path startup/Cargo.toml --release --locked $FLAGS
+            cp startup/target/release/panel-check "$RUNNER_TEMP/$v"
+          done
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1;fi
+          git diff --exit-code
+      - name: Compare all 32 frames with the same renderer
+        run: |
+          python3 - <<'PY'
+          import os,subprocess,pathlib,filecmp
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          for v in 'AB':
+              path=root/('output'+v)
+              path.mkdir()
+              subprocess.run([root/v,'pixels'],check=True,cwd=path,timeout=195)
+          names=sorted(p.name for p in (root/'outputA').glob('*.bgra'))
+          assert len(names)==32
+          for name in names:
+              a,b=(root/('output'+v)/name for v in 'AB')
+              assert a.stat().st_size==b.stat().st_size==1920*1080*4
+              if not filecmp.cmp(a,b,shallow=False):
+                  delta=max(abs(x-y) for x,y in zip(a.read_bytes(),b.read_bytes()))
+                  print(name,'max channel delta',delta)
+                  assert delta<=1
+          print('exact frames',sum(filecmp.cmp(root/'outputA'/name,root/'outputB'/name,shallow=False) for name in names))
+          PY
+      - name: Compare CPU, GPU time and fragment counts with six alternating pairs
+        run: |
+          python3 - <<'PY'
+          import math,os,re,statistics as st,subprocess,sys
+          root=os.environ['RUNNER_TEMP']
+          darwin=sys.platform=='darwin'
+          def run(v,n):
+              cmd=['/usr/bin/time']+(['-l'] if darwin else ['-f','%M maximum resident set size'])
+              r=subprocess.run(cmd+[os.path.join(root,v),str(n)],text=True,capture_output=True,timeout=220)
+              if r.returncode: print(r.stderr[-2500:]);r.check_returncode()
+              peak=int(re.search(r'(\d+)\s+maximum resident set size',r.stderr)[1])/(2**20 if darwin else 1024)
+              data={'peak RSS MiB':peak}
+              for name in ['rounded','glass','flat']:
+                  rows=[list(map(int,l.split()[2:])) for l in r.stdout.splitlines() if l.startswith('data '+name+' ')]
+                  assert len(rows)==n
+                  for i,(tag,col) in enumerate(zip(['scene','submit + wait','gpu','fragments','culled','batches','primitives'],zip(*rows))):
+                      scale=1000 if i<3 else 1
+                      data[name+' '+tag]=st.median(col)/scale
+                      if i<3:data[name+' '+tag+' p95']=sorted(col)[math.ceil(.95*n)-1]/scale
+                  if name=='glass':assert all(row[4]==0 for row in rows)
+                  if name=='rounded':assert all((row[4]==0)==(v=='A') for row in rows)
+              print(v,n,*(round(x,3) for x in data.values()),flush=True)
+              return data
+          for n in [2,6]:
+              for v in 'AB':run(v,n)
+          data={'A':[],'B':[]}
+          for i in range(6):
+              for v in ('AB' if i%2==0 else 'BA'):data[v].append(run(v,32))
+          for k in data['A'][0]:
+              a,b=([r[k] for r in data[v]] for v in 'AB')
+              x,y=map(st.median,[a,b])
+              print('compare',k,round(x,3),round(y,3),round((y/x-1)*100,2) if x else 'n/a','wins',sum(aa>bb for aa,bb in zip(a,b)))
+          PY
+      - name: Check GPUI scene tests and Metal
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p gpui --lib scene::tests:: -- --test-threads=1
+          cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- --test-threads=1
