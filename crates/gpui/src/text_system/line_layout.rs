@@ -3692,22 +3692,19 @@ fn line_bytes(key: &CacheKey, layout: &LineLayout) -> usize {
 }
 
 /// Bytes retained by a cached wrapped line, not counting an unwrapped line it shares.
-fn wrapped_line_bytes(key: &CacheKey, line: &WrappedLineLayout) -> usize {
+fn wrapped_line_bytes(key: &CacheKey, cached: &CachedWrap) -> usize {
+    let line = &cached.layout;
     let boundaries = if line.wrap_boundaries.spilled() {
         line.wrap_boundaries.capacity() * size_of::<WrapBoundary>()
     } else {
         0
     };
-    let layout = &line.unwrapped_layout;
-    let own_glyphs = if line.wrap_boundaries.is_empty() || !layout.has_mixed_order() {
-        0
+    let own_glyphs = if cached.original.is_some() {
+        layout_bytes(&line.unwrapped_layout)
     } else {
-        layout_bytes(layout)
+        0
     };
-    key.entry_bytes::<Arc<WrappedLineLayout>>()
-        + arc_bytes::<WrappedLineLayout>()
-        + boundaries
-        + own_glyphs
+    key.entry_bytes::<CachedWrap>() + arc_bytes::<WrappedLineLayout>() + boundaries + own_glyphs
 }
 
 struct LayoutTable<T> {
@@ -3809,7 +3806,7 @@ pub(super) struct LineLayoutCache {
 #[derive(Default)]
 struct LineLayoutCacheState {
     lines: LayoutTable<CachedLine>,
-    wrapped_lines: LayoutTable<Arc<WrappedLineLayout>>,
+    wrapped_lines: LayoutTable<CachedWrap>,
     /// The long lines shaped last, oldest first, whose glyphs their next versions can keep.
     growing_lines: SmallVec<[Weak<CacheKey>; MAX_GROWING_LINES]>,
     has_layout_index: bool,
@@ -4041,6 +4038,11 @@ impl WrapPlan {
     }
 }
 
+struct CachedWrap {
+    layout: Arc<WrappedLineLayout>,
+    original: Option<Arc<LineLayout>>,
+}
+
 struct CachedLine {
     layout: Arc<LineLayout>,
     plan: std::cell::OnceCell<WrapPlan>,
@@ -4206,7 +4208,7 @@ impl LineLayoutCache {
             _wrapped_lines: state
                 .wrapped_lines
                 .used_since(start.wrapped_lines_index)
-                .cloned()
+                .map(|wrap| wrap.layout.clone())
                 .collect(),
         }
     }
@@ -4238,8 +4240,8 @@ impl LineLayoutCache {
         // stay cached. Wrapped lines go first, since they hold their unwrapped lines.
         wrapped_lines.finish_frame(
             retained_bytes,
-            |layout| Arc::strong_count(layout) > 1,
-            |key, layout| wrapped_line_bytes(key, layout),
+            |wrap| Arc::strong_count(&wrap.layout) > 1,
+            wrapped_line_bytes,
         );
         lines.finish_frame(
             retained_bytes,
@@ -4287,13 +4289,15 @@ impl LineLayoutCache {
         SharedString: From<Text>,
     {
         let _font_generation = self.clear_if_font_generation_changed();
+        let constraint = LineConstraint::Wrapped {
+            wrap_width,
+            max_lines,
+        };
         let lookup = CacheKeyRef {
             text: text.as_ref(),
             font_size,
             runs,
-            wrap_width,
-            max_lines,
-            force_width: None,
+            constraint,
         };
 
         let mut state = self.state.borrow_mut();
@@ -4302,8 +4306,7 @@ impl LineLayoutCache {
         let recording = state.has_layout_index;
         if !has_room && !state.wrapped_lines.entries.is_empty() {
             let unwrapped = CacheKeyRef {
-                wrap_width: None,
-                max_lines: None,
+                constraint: LineConstraint::Unwrapped { force_width: None },
                 ..lookup
             };
             if let Some((key, line)) = state.lines.lookup(&unwrapped, recording, |line| {
@@ -4313,10 +4316,10 @@ impl LineLayoutCache {
                 return (layout, read_text(&key.text));
             }
         }
-        if let Some((key, layout)) = state.wrapped_lines.lookup(&lookup, recording, |_| true) {
-            return (layout.clone(), read_text(&key.text));
+        if let Some((key, wrap)) = state.wrapped_lines.lookup(&lookup, recording, |_| true) {
+            return (wrap.layout.clone(), read_text(&key.text));
         }
-        let (layout, text, key) = self.with_line(
+        let (layout, text, entry) = self.with_line(
             &mut state,
             text,
             font_size,
@@ -4325,25 +4328,31 @@ impl LineLayoutCache {
             |line, key, line_cached| {
                 let layout = line.wrapped_layout(&key.text, wrap_width, max_lines);
                 let text = read_text(&key.text);
-                let key = (line_cached && has_room).then(|| CacheKey {
-                    text: key.text.clone(),
-                    font_size: key.font_size,
-                    runs: key.runs.clone(),
-                    wrap_width,
-                    max_lines,
-                    force_width: key.force_width,
-                    used: AtomicBool::new(false),
+                let entry = (line_cached && has_room).then(|| {
+                    let key = CacheKey {
+                        text: key.text.clone(),
+                        font_size: key.font_size,
+                        runs: key.runs.clone(),
+                        constraint,
+                        used: AtomicBool::new(false),
+                    };
+                    let wrap = CachedWrap {
+                        original: (!Arc::ptr_eq(&line.layout, &layout.unwrapped_layout))
+                            .then(|| line.layout.clone()),
+                        layout: layout.clone(),
+                    };
+                    (key, wrap)
                 });
-                (layout, text, key)
+                (layout, text, entry)
             },
         );
 
         // A wrapped line keeps its unwrapped line alive, so it is only cached
         // while that line is cached and therefore counted.
-        if let Some(key) = key
-            && state.reserve(wrapped_line_bytes(&key, &layout), budget)
+        if let Some((key, wrap)) = entry
+            && state.reserve(wrapped_line_bytes(&key, &wrap), budget)
         {
-            state.wrapped_lines.insert(key, layout.clone());
+            state.wrapped_lines.insert(key, wrap);
         }
         (layout, text)
     }
@@ -4387,9 +4396,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
-            wrap_width: None,
-            max_lines: None,
-            force_width,
+            constraint: LineConstraint::Unwrapped { force_width },
         };
 
         if let Some((key, line)) = state.lines.lookup(key, state.has_layout_index, |_| true) {
@@ -4413,9 +4420,7 @@ impl LineLayoutCache {
             text,
             font_size,
             runs: SmallVec::from(runs),
-            wrap_width: None,
-            max_lines: None,
-            force_width,
+            constraint: LineConstraint::Unwrapped { force_width },
             used: AtomicBool::new(false),
         };
         for run in &mut layout.runs {
@@ -4602,14 +4607,23 @@ pub struct FontRun {
     pub font_id: FontId,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum LineConstraint {
+    Unwrapped {
+        force_width: Option<Pixels>,
+    },
+    Wrapped {
+        wrap_width: Option<Pixels>,
+        max_lines: Option<usize>,
+    },
+}
+
 #[derive(Debug)]
 struct CacheKey {
     text: SharedString,
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
-    wrap_width: Option<Pixels>,
-    max_lines: Option<usize>,
-    force_width: Option<Pixels>,
+    constraint: LineConstraint,
     used: AtomicBool,
 }
 
@@ -4618,9 +4632,7 @@ struct CacheKeyRef<'a> {
     text: &'a str,
     font_size: Pixels,
     runs: &'a [FontRun],
-    wrap_width: Option<Pixels>,
-    max_lines: Option<usize>,
-    force_width: Option<Pixels>,
+    constraint: LineConstraint,
 }
 
 impl Equivalent<Arc<CacheKey>> for CacheKeyRef<'_> {
@@ -4635,18 +4647,14 @@ impl CacheKey {
             text,
             font_size,
             runs,
-            wrap_width,
-            max_lines,
-            force_width,
+            constraint,
             used: _,
         } = self;
         CacheKeyRef {
             text,
             font_size: *font_size,
             runs: runs.as_slice(),
-            wrap_width: *wrap_width,
-            max_lines: *max_lines,
-            force_width: *force_width,
+            constraint: *constraint,
         }
     }
 }
@@ -4740,9 +4748,7 @@ mod tests {
             text: SharedString::new("line"),
             font_size: px(14.),
             runs: SmallVec::new(),
-            wrap_width: None,
-            max_lines: None,
-            force_width: None,
+            constraint: LineConstraint::Unwrapped { force_width: None },
             used: AtomicBool::new(false),
         };
         let mut table = LayoutTable::default();
@@ -7612,12 +7618,16 @@ mod tests {
     fn assert_wrapped_lines_are_counted(cache: &LineLayoutCache) {
         let state = cache.state.borrow();
         for wrapped in state.wrapped_lines.entries.values() {
+            let source = wrapped
+                .original
+                .as_ref()
+                .unwrap_or(&wrapped.layout.unwrapped_layout);
             assert!(
                 state
                     .lines
                     .entries
                     .values()
-                    .any(|line| Arc::ptr_eq(&line.layout, &wrapped.unwrapped_layout))
+                    .any(|line| Arc::ptr_eq(&line.layout, source))
             );
         }
     }
@@ -7761,6 +7771,127 @@ mod tests {
         assert!(Arc::ptr_eq(&original, &wrapped.unwrapped_layout));
         assert!(wrapped.row_count() > 1);
         assert_eq!(measured_bytes(&cache), cache.byte_budget);
+    }
+
+    fn mixed_cache() -> (LineLayoutCache, [FontRun; 1]) {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let text = "aאב";
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: FontId(0),
+        }];
+        let layout = wrap_fixture(text, &[0, 3, 1], 100., None).unwrapped_layout;
+        assert!(layout.has_mixed_order());
+        let key = CacheKey {
+            text: text.into(),
+            font_size: layout.font_size,
+            runs: SmallVec::from_slice(&runs),
+            constraint: LineConstraint::Unwrapped { force_width: None },
+            used: AtomicBool::new(false),
+        };
+        let mut state = cache.state.borrow_mut();
+        state.retained_bytes = line_bytes(&key, &layout);
+        state.lines.insert(
+            key,
+            CachedLine {
+                layout,
+                plan: Default::default(),
+            },
+        );
+        drop(state);
+        (cache, runs)
+    }
+
+    #[test]
+    fn reordered_wrap_counts_its_glyphs_and_preserves_run_directions() {
+        let (cache, runs) = mixed_cache();
+        let wrap = |width| cache.layout_wrapped_line("aאב", px(16.), &runs, Some(px(width)), None);
+        let before = cache.state.borrow().retained_bytes;
+        let wide = wrap(100.);
+        let shared = cache.state.borrow().retained_bytes - before;
+        let narrow = wrap(10.);
+        assert_eq!(narrow.row_count(), 3);
+        let indices = narrow
+            .unwrapped_layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .collect::<Vec<_>>();
+        assert_eq!(indices, [0, 1, 3]);
+        for (index, direction) in [
+            (0, WritingDirection::LeftToRight),
+            (1, WritingDirection::RightToLeft),
+            (3, WritingDirection::RightToLeft),
+        ] {
+            assert_eq!(narrow.run_direction_for_index(index), Some(direction));
+        }
+        assert!(!Arc::ptr_eq(
+            &wide.unwrapped_layout,
+            &narrow.unwrapped_layout
+        ));
+        let boundaries = narrow.wrap_boundaries.capacity() * size_of::<WrapBoundary>();
+        assert_eq!(
+            cache.state.borrow().retained_bytes - before - shared,
+            shared + boundaries + layout_bytes(&narrow.unwrapped_layout)
+        );
+    }
+
+    #[test]
+    fn reordered_wrap_needs_room_for_the_entire_copy() {
+        let (full, runs) = mixed_cache();
+        let wrap = |cache: &LineLayoutCache| {
+            cache.layout_wrapped_line("aאב", px(16.), &runs, Some(px(10.)), None)
+        };
+        let expected = wrap(&full);
+        let required = full.state.borrow().retained_bytes;
+        for allowance in [required - 1, required] {
+            let (mut cache, _) = mixed_cache();
+            cache.byte_budget = allowance * WRAPPED_LINES_BUDGET_DIVISOR;
+            let source = cache.layout_line("aאב", px(16.), &runs, None);
+            let before = cache.state.borrow().retained_bytes;
+            let first = wrap(&cache);
+            assert_eq!(first.wrap_boundaries, expected.wrap_boundaries);
+            assert_eq!(Arc::ptr_eq(&first, &wrap(&cache)), allowance == required);
+            assert_eq!(
+                cache.state.borrow().retained_bytes,
+                if allowance == required {
+                    required
+                } else {
+                    before
+                }
+            );
+            assert!(Arc::ptr_eq(
+                &source,
+                &cache.layout_line("aאב", px(16.), &runs, None)
+            ));
+            assert_wrapped_lines_are_counted(&cache);
+        }
+    }
+
+    #[test]
+    fn reordered_wrap_keeps_its_shape_for_hits_and_replay_at_the_budget() {
+        let (mut cache, runs) = mixed_cache();
+        let wrap = |cache: &LineLayoutCache| {
+            cache.layout_wrapped_line("aאב", px(16.), &runs, Some(px(10.)), None)
+        };
+        let first = wrap(&cache);
+        cache.byte_budget = cache.state.borrow().retained_bytes;
+        let start = cache.layout_index();
+        assert!(Arc::ptr_eq(&first, &wrap(&cache)));
+        let end = cache.layout_index();
+        assert_eq!(start.lines_index, end.lines_index);
+        assert_eq!(start.wrapped_lines_index + 1, end.wrapped_lines_index);
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        cache.finish_frame();
+        cache.reuse_layouts(start..end);
+        cache.finish_frame();
+        assert!(weak.upgrade().is_some());
+        assert_eq!(cache.state.borrow().lines.entries.len(), 1);
+        assert_eq!(cache.state.borrow().retained_bytes, cache.byte_budget);
+        cache.finish_frame();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(cache.state.borrow().retained_bytes, 0);
     }
 
     #[test]
