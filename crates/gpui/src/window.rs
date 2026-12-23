@@ -66,7 +66,6 @@ use std::{
     any::{Any, TypeId},
     borrow::Cow,
     cell::{Cell, RefCell},
-    cmp,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -101,6 +100,7 @@ use frame_records::{
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
 use native_view::NativeViewState;
+pub(crate) use replay::PrepaintedView;
 #[cfg(debug_assertions)]
 pub use style::DebugBelow;
 use tab_stop::TabStopMap;
@@ -161,7 +161,9 @@ struct WindowInvalidatorInner {
     dirty: bool,
     draw_phase: DrawPhase,
     notified_views: Vec<EntityId>,
+    notified_views_retention: BufferRetention,
     notified_view_ids: FxHashSet<EntityId>,
+    notified_view_ids_retention: BufferRetention,
     update_count: usize,
     #[cfg(feature = "profiler")]
     frame_dirty: FrameDirtyAccumulator,
@@ -194,7 +196,9 @@ impl WindowInvalidator {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 notified_views: Vec::new(),
+                notified_views_retention: BufferRetention::default(),
                 notified_view_ids: FxHashSet::default(),
+                notified_view_ids_retention: BufferRetention::default(),
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -863,6 +867,7 @@ impl TooltipId {
 pub(crate) struct TooltipBounds {
     id: TooltipId,
     bounds: Bounds<Pixels>,
+    contains_mouse: bool,
 }
 
 #[derive(Clone)]
@@ -1803,6 +1808,8 @@ impl PendingInputTimeout {
 
 #[derive(Debug)]
 struct PendingKeyFlags {
+    // A tapped modifier is pending without a key press.
+    is_key_down: bool,
     is_held: bool,
     prefer_character_input: bool,
 }
@@ -4365,19 +4372,21 @@ impl Window {
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
-        let kept: FxHashSet<_> = self
-            .rendered_frame
-            .scene
-            .native_views
-            .iter()
-            .map(|p| p.hitbox_id)
-            .collect();
-        if self
-            .rendered_frame
-            .records
-            .reconcile_native_view_hitboxes(&kept)
-        {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        if self.rendered_frame.records.has_native_view_hitboxes() {
+            let kept: FxHashSet<_> = self
+                .rendered_frame
+                .scene
+                .native_views
+                .iter()
+                .map(|p| p.hitbox_id)
+                .collect();
+            if self
+                .rendered_frame
+                .records
+                .reconcile_native_view_hitboxes(&kept)
+            {
+                self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+            }
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -4473,9 +4482,22 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         self.apply_view_notifications();
-        let mut invalidator = self.invalidator.inner.borrow_mut();
+        let invalidator = &mut *self.invalidator.inner.borrow_mut();
+        let used = invalidator.notified_views.len();
         invalidator.notified_views.clear();
         invalidator.notified_view_ids.clear();
+        shrink_vec(
+            &mut invalidator.notified_views,
+            &mut invalidator.notified_views_retention,
+            used,
+        );
+        if let Some(target) = invalidator.notified_view_ids_retention.shrink_target(
+            used,
+            invalidator.notified_view_ids.capacity(),
+            size_of::<EntityId>(),
+        ) {
+            invalidator.notified_view_ids.shrink_to(target);
+        }
         self.processed_view_notifications = 0;
     }
 
@@ -4704,6 +4726,9 @@ impl Window {
         self.paint_deferred_draws(0..overlay_deferred_start, cx);
 
         if let Some(mut prompt_element) = prompt_element {
+            self.rendered_frame
+                .records
+                .push_tab_stop(tab_stop::TabStopOperation::Cover);
             prompt_element.paint(self, cx);
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
@@ -4781,11 +4806,6 @@ impl Window {
                 let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
                 if new_x >= window_bounds.left() {
                     tooltip_bounds.origin.x = new_x;
-                } else {
-                    tooltip_bounds.origin.x = cmp::max(
-                        window_bounds.left(),
-                        tooltip_bounds.origin.x - (tooltip_bounds.right() - window_bounds.right()),
-                    );
                 }
             }
 
@@ -4793,14 +4813,16 @@ impl Window {
                 let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
                 if new_y >= window_bounds.top() {
                     tooltip_bounds.origin.y = new_y;
-                } else {
-                    tooltip_bounds.origin.y = cmp::max(
-                        window_bounds.top(),
-                        tooltip_bounds.origin.y
-                            - (tooltip_bounds.bottom() - window_bounds.bottom()),
-                    );
                 }
             }
+
+            // The original pointer position can be outside the resized window even after
+            // flipping the tooltip. Prefer the top left if the tooltip exceeds the viewport.
+            let last_origin = window_bounds.bottom_right() - Point::from(tooltip_size);
+            tooltip_bounds.origin = tooltip_bounds
+                .origin
+                .min(&last_origin)
+                .max(&window_bounds.origin);
 
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
@@ -4818,6 +4840,7 @@ impl Window {
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
                 bounds: tooltip_bounds,
+                contains_mouse: tooltip_bounds.contains(&self.mouse_position()),
             });
             return Some(element);
         }
@@ -5986,7 +6009,7 @@ impl Window {
             order: 0,
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
-            background: quad.background.opacity(opacity),
+            background: quad.background.opacity(opacity).scale(self.scale_factor()),
             border_color: quad.border_color.opacity(opacity),
             corner_radii,
             border_widths: snapped_border_widths,
@@ -6100,7 +6123,7 @@ impl Window {
             path,
             scale_factor,
             content_mask,
-            color.opacity(opacity),
+            color.opacity(opacity).scale(scale_factor),
         ));
     }
 
@@ -7590,12 +7613,7 @@ impl Window {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate();
-                let update_count_before = self.invalidator.update_count();
                 self.dispatch_mouse_event(&scroll_wheel, cx);
-                if scroll_wheel.touch_phase == crate::TouchPhase::Moved {
-                    let moved = self.invalidator.update_count() > update_count_before;
-                    self.touch_gestures.set_momentum_moves_content(moved);
-                }
             }
             RecognizedTouchGesture::Tap { mut down, mut up } => {
                 self.mouse_position = up.position;
@@ -7670,13 +7688,40 @@ impl Window {
 
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
-            if let Some(gesture) = window.touch_gestures.tick_momentum() {
-                window.dispatch_recognized_touch_gesture(gesture, cx);
-            }
+            window.tick_touch_momentum(Instant::now(), cx);
             if window.touch_gestures.has_momentum() {
                 window.schedule_touch_momentum_tick();
             }
         });
+    }
+
+    /// Steps the fling to `now` and dispatches the step as a scroll. A fling
+    /// whose steps move nothing ends after a few of them, see
+    /// [`TouchGestureRecognizer::end_idle_momentum`].
+    fn tick_touch_momentum(&mut self, now: Instant, cx: &mut App) {
+        let Some(gesture) = self.touch_gestures.tick_momentum_at(now) else {
+            return;
+        };
+        let told_before = self.touch_momentum_changes(cx);
+        self.dispatch_recognized_touch_gesture(gesture, cx);
+        let moved = self.touch_momentum_changes(cx) != told_before;
+        if let Some(ended) = self.touch_gestures.end_idle_momentum(moved) {
+            self.dispatch_recognized_touch_gesture(ended, cx);
+        }
+    }
+
+    /// What tells that a momentum step changed something, as three counts:
+    /// the window's invalidations, the frames it asked for and the changes the
+    /// app was told of ([`App::changes_told`]). A step that moved content
+    /// notifies its view or asks for a frame, and a scroll that moves nothing
+    /// does neither. Each count only grows during a step, so a difference
+    /// between two readings means something was told of a change.
+    fn touch_momentum_changes(&self, cx: &App) -> [u64; 3] {
+        [
+            self.invalidator.update_count() as u64,
+            self.next_frame_callbacks.borrow().len() as u64,
+            cx.changes_told(),
+        ]
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
@@ -7700,7 +7745,7 @@ impl Window {
         }
 
         // An exit says the pointer is no longer here, so it can't claim the drag preview.
-        if !drag_ended && !event.is::<crate::MouseExitEvent>() {
+        if !event.is::<FileDropEvent>() && !event.is::<crate::MouseExitEvent>() {
             cx.move_drag_pointer(self.handle.window_id());
         }
 
@@ -7737,6 +7782,16 @@ impl Window {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_up.button);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
+            self.refresh();
+        }
+
+        // An element that isn't painted has no mouse listeners to update its hoverable tooltip, so
+        // draw again and let prepaint do it.
+        if event.is::<MouseMoveEvent>()
+            && self.tooltip_bounds.as_ref().is_some_and(|tooltip| {
+                tooltip.bounds.contains(&self.mouse_position()) != tooltip.contains_mouse
+            })
+        {
             self.refresh();
         }
 
@@ -7945,6 +8000,12 @@ impl Window {
             self,
         );
         if !cx.is_propagating() {
+            // The tap was consumed, but listeners still track which modifiers are held.
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+            cx.propagate();
+            self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+            cx.stop_propagation();
             return;
         }
 
@@ -7987,6 +8048,7 @@ impl Window {
             let previous_timeout = currently_pending.timeout.take();
             currently_pending.keystrokes = match_result.pending;
             currently_pending.key_flags.push(PendingKeyFlags {
+                is_key_down: key_down.is_some(),
                 is_held: key_down.is_some_and(|event| event.is_held),
                 prefer_character_input,
             });
@@ -8348,6 +8410,7 @@ impl Window {
             .expect("every pending key has flags");
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let context_stack = self.context_stack();
 
         let event = KeyDownEvent {
             keystroke: replay.keystroke.clone(),
@@ -8365,7 +8428,7 @@ impl Window {
                         &replay.keystroke,
                         input_preference,
                         Some(binding.action.as_ref()),
-                        Vec::default(),
+                        context_stack,
                         self,
                     );
                     return;
@@ -8373,15 +8436,17 @@ impl Window {
             }
         }
 
-        self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
-        if !cx.is_propagating() {
-            return;
+        if flags.is_key_down {
+            self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
+            if !cx.is_propagating() {
+                return;
+            }
         }
         cx.dispatch_keystroke_observers(
             &replay.keystroke,
             input_preference,
             None,
-            self.context_stack(),
+            context_stack,
             self,
         );
         if let Some(input) = replay.keystroke.key_char.as_deref()
@@ -12861,6 +12926,9 @@ mod tests {
                 Some(&reentry_position)
             );
 
+            cx.exit_platform_file_drag(second_destination.window_id());
+            assert!(cx.has_active_drag());
+
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
             assert!(!cx.has_active_drag());
 
@@ -13026,6 +13094,21 @@ mod tests {
         assert!(drops.borrow().is_empty(), "unexpected drops: {drops:?}");
         assert!(moves.borrow().is_empty());
         assert!(!still_dragging);
+    }
+
+    #[gpui::test]
+    fn file_drag_exit_only_ends_the_drag_in_its_current_target(cx: &mut TestAppContext) {
+        let first = cx.add_window(|_, _| Empty).window_id();
+        let second = cx.add_window(|_, _| Empty).window_id();
+        cx.update(|cx| {
+            for target in [first, second] {
+                cx.enter_platform_file_drag(target, Point::default(), ExternalPaths::default());
+            }
+            cx.exit_platform_file_drag(first);
+            assert!(cx.has_active_drag());
+            cx.exit_platform_file_drag(second);
+            assert!(!cx.has_active_drag());
+        });
     }
 
     #[gpui::test]
@@ -13471,8 +13554,18 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
-                .child(div().w(px(50.)).h(px(50.)).track_focus(&self.a))
-                .child(div().w(px(50.)).h(px(50.)).track_focus(&self.b))
+                .child(
+                    div()
+                        .size(px(50.))
+                        .track_focus(&self.a)
+                        .on_key_down(|_, window, cx| window.blur(cx)),
+                )
+                .child(
+                    div()
+                        .size(px(50.))
+                        .track_focus(&self.b)
+                        .focus(|style| style.bg(crate::red())),
+                )
         }
     }
 
@@ -13519,6 +13612,78 @@ mod tests {
             })
             .unwrap();
         assert_eq!(b_focus_count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn focus_restored_after_explicit_blur_is_rendered(cx: &mut TestAppContext) {
+        for forward_back in [false, true] {
+            let count = Rc::new(Cell::new(0));
+            let (view, cx) = cx.add_window_view({
+                let count = count.clone();
+                move |window, cx| {
+                    let a = cx.focus_handle();
+                    let b = cx.focus_handle();
+                    window.focus(&a, cx);
+                    cx.on_focus_lost(window, |this: &mut FocusForwarder, window, cx| {
+                        window.focus(&this.b, cx);
+                    })
+                    .detach();
+                    cx.on_focus(&b, window, move |this, window, cx| {
+                        count.set(count.get() + 1);
+                        if forward_back {
+                            window.focus(&this.a, cx);
+                        }
+                    })
+                    .detach();
+                    FocusForwarder { a, b }
+                }
+            });
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            cx.simulate_keystrokes("escape");
+            let platform = cx.platform_window();
+            for _ in 0..20 {
+                platform.simulate_scheduled_frame();
+            }
+            assert!(!platform.frame_scheduled(), "the window keeps redrawing");
+            cx.update(|window, cx| {
+                let view = view.read(cx);
+                let target = if forward_back { &view.a } else { &view.b };
+                assert!(target.is_focused(window));
+                assert_eq!(count.get(), 1);
+                let focus_style = crate::red().into();
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(
+                    quads.iter().any(|quad| quad.background == focus_style),
+                    !forward_back
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn restoring_focus_to_a_missing_element_after_blur_does_not_request_a_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let a = cx.focus_handle();
+            let missing = cx.focus_handle();
+            window.focus(&a, cx);
+            cx.on_focus_lost(window, move |_, window, cx| window.focus(&missing, cx))
+                .detach();
+            FocusForwarder {
+                a,
+                b: cx.focus_handle(),
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.focused(cx).is_some());
+            assert!(!window.invalidator.is_dirty());
+        });
     }
 
     struct InlineEditor {
@@ -13599,6 +13764,7 @@ mod tests {
 
     #[gpui::test]
     fn test_restored_focus_that_is_lost_again_does_not_redraw_forever(cx: &mut TestAppContext) {
+        close_inline_editor(cx, |_, window, cx| window.blur(cx));
         close_inline_editor(cx, |this, window, cx| window.focus(&this.editor, cx));
         close_inline_editor(cx, |_, window, cx| {
             cx.defer_in(window, |this, window, cx| window.focus(&this.editor, cx));
@@ -14874,6 +15040,57 @@ mod tests {
         assert_eq!(actual.wave_thickness, expected.wave_thickness);
     }
 
+    #[gpui::test]
+    fn patterns_grow_with_the_scale_factor(cx: &mut TestAppContext) {
+        let ink = crate::red();
+        let gradient = crate::linear_gradient(
+            90.,
+            crate::linear_color_stop(crate::red(), 0.),
+            crate::linear_color_stop(crate::blue(), 1.),
+        );
+        let cx = cx.add_empty_window();
+        cx.simulate_scale_factor_change(1.5);
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    window.clear_painted_scene();
+                    for background in [
+                        crate::pattern_slash(ink, 4., 2.),
+                        crate::checkerboard(ink, 5.),
+                        gradient,
+                    ] {
+                        window.paint_quad(crate::fill(bounds, background));
+                    }
+                    let mut path = crate::PathBuilder::fill();
+                    path.move_to(bounds.origin);
+                    path.line_to(bounds.top_right());
+                    path.line_to(bounds.bottom_right());
+                    path.close();
+                    window.paint_path(path.build().unwrap(), crate::checkerboard(ink, 5.));
+
+                    let scene = window.flatten_painted_scene();
+                    assert_eq!(
+                        scene
+                            .quads
+                            .iter()
+                            .map(|quad| quad.background)
+                            .collect::<Vec<_>>(),
+                        [
+                            crate::pattern_slash(ink, 6., 3.),
+                            crate::checkerboard(ink, 7.5),
+                            gradient,
+                        ]
+                    );
+                    let mut paints = Vec::new();
+                    scene.paths[0].append_to(&mut paints, &mut Vec::new(), &mut Vec::new());
+                    assert_eq!(paints[0].color, crate::checkerboard(ink, 7.5));
+                },
+            )
+            .size_full()
+        });
+    }
+
     struct WavyUnderlineWave {
         period: f32,
         amplitude: f32,
@@ -15109,6 +15326,175 @@ mod tests {
         });
     }
 
+    /// A page with a scroller of 40 rows of 50 px in 400 px: a list, or a div
+    /// holding the same rows. Each row counts its clicks.
+    enum FlingScroller {
+        List(crate::ListState),
+        Div(crate::ScrollHandle),
+    }
+
+    struct FlingPage {
+        scroller: FlingScroller,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for FlingPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            let row = move |ix: usize| {
+                let clicks = clicks.clone();
+                div()
+                    .id(("row", ix))
+                    .w(px(200.))
+                    .h(px(50.))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            };
+            match &self.scroller {
+                FlingScroller::List(state) => {
+                    crate::list(state.clone(), move |ix, _, _| row(ix).into_any_element())
+                        .w(px(200.))
+                        .h(px(400.))
+                        .into_any_element()
+                }
+                FlingScroller::Div(handle) => div()
+                    .id("scroller")
+                    .overflow_y_scroll()
+                    .track_scroll(handle)
+                    .w(px(200.))
+                    .h(px(400.))
+                    .children((0..40).map(row))
+                    .into_any_element(),
+            }
+        }
+    }
+
+    fn fling_window(
+        cx: &mut TestAppContext,
+        list: bool,
+    ) -> (crate::WindowHandle<FlingPage>, Rc<Cell<usize>>) {
+        let clicks = Rc::new(Cell::new(0));
+        let scroller = if list {
+            FlingScroller::List(
+                crate::ListState::new(40, crate::ListAlignment::Top, px(100.))
+                    .with_uniform_item_height(px(50.)),
+            )
+        } else {
+            FlingScroller::Div(crate::ScrollHandle::new())
+        };
+        let window = cx.add_window({
+            let clicks = clicks.clone();
+            move |_, _| FlingPage { scroller, clicks }
+        });
+        (window, clicks)
+    }
+
+    /// One event of the test's finger at `y` on the page, sampled `age_ms` ago.
+    fn fling_touch(
+        window: crate::WindowHandle<FlingPage>,
+        cx: &mut TestAppContext,
+        phase: TouchPhase,
+        y: f32,
+        age_ms: u64,
+    ) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                TouchEvent {
+                    id: TouchId(1),
+                    phase,
+                    position: point(px(100.), px(y)),
+                    predicted_position: None,
+                    force: None,
+                    timestamp: Some(std::time::Instant::now() - Duration::from_millis(age_ms)),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+    }
+
+    /// A hard flick of about 2000 px/s, 100 px down or up the page, which leaves
+    /// its momentum running.
+    fn fling_flick(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, up: bool) {
+        let ys = if up {
+            [300., 267., 234., 201., 200.]
+        } else {
+            [100., 133., 166., 199., 200.]
+        };
+        fling_touch(window, cx, TouchPhase::Started, ys[0], 80);
+        fling_touch(window, cx, TouchPhase::Moved, ys[1], 64);
+        fling_touch(window, cx, TouchPhase::Moved, ys[2], 48);
+        fling_touch(window, cx, TouchPhase::Moved, ys[3], 32);
+        fling_touch(window, cx, TouchPhase::Ended, ys[4], 16);
+        assert!(has_fling(window, cx), "the flick leaves a fling running");
+    }
+
+    fn has_fling(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext) -> bool {
+        window
+            .update(cx, |_, window, _| window.touch_gestures.has_momentum())
+            .unwrap()
+    }
+
+    /// Steps the fling's curve to its `n`th 16 ms frame, as the frame loop does.
+    fn fling_frame(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, n: u32) {
+        cx.update_window(window.into(), |_, window, cx| {
+            let (started, _) = window.touch_gestures.momentum_curve().expect("a fling");
+            window.tick_touch_momentum(started + Duration::from_millis(16) * n, cx);
+        })
+        .unwrap();
+    }
+
+    /// A touch down and up at `y` on the page, without movement.
+    fn fling_tap(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, y: f32) {
+        fling_touch(window, cx, TouchPhase::Started, y, 0);
+        fling_touch(window, cx, TouchPhase::Ended, y, 0);
+    }
+
+    /// A fling towards the end the content is already at moves nothing, so it
+    /// ends after three of its steps, and a tap after it is a tap, not a catch.
+    /// A fling whose steps move the content keeps its whole curve.
+    #[gpui::test]
+    fn a_fling_into_the_end_it_is_at_ends_and_the_next_tap_clicks(cx: &mut TestAppContext) {
+        for list in [true, false] {
+            let name = if list { "list" } else { "div" };
+
+            // Down the page, towards the top it is at.
+            let (window, clicks) = fling_window(cx, list);
+            fling_flick(window, cx, false);
+            fling_frame(window, cx, 1);
+            fling_frame(window, cx, 2);
+            assert!(
+                has_fling(window, cx),
+                "{name}: two steps that move nothing do not end it"
+            );
+            fling_frame(window, cx, 3);
+            assert!(
+                !has_fling(window, cx),
+                "{name}: three steps that move nothing end it"
+            );
+            fling_tap(window, cx, 25.);
+            assert_eq!(clicks.get(), 1, "{name}: a tap after the fling stopped");
+
+            // Up the page: every step moves the content, so the fling runs on,
+            // and a touch on it catches it rather than clicking.
+            let (window, clicks) = fling_window(cx, list);
+            fling_flick(window, cx, true);
+            for n in 1..=10 {
+                fling_frame(window, cx, n);
+            }
+            assert!(
+                has_fling(window, cx),
+                "{name}: steps that move content keep the fling"
+            );
+            fling_tap(window, cx, 25.);
+            assert_eq!(
+                clicks.get(),
+                0,
+                "{name}: a touch on a running fling catches it"
+            );
+        }
+    }
+
     fn dispatch_touch<T: 'static>(
         window: crate::WindowHandle<T>,
         cx: &mut TestAppContext,
@@ -15288,6 +15674,63 @@ mod tests {
             .unwrap();
         }
         assert_eq!(glass.read_with(cx, |glass, _| glass.renders), 1);
+    }
+
+    #[gpui::test]
+    fn a_cached_view_shown_twice_paints_and_handles_events_once_per_place(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            move |_, cx| {
+                let button = fn_view(cx, move |_, _| {
+                    let clicks = clicks.clone();
+                    div()
+                        .size_full()
+                        .bg(crate::red())
+                        .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
+                            clicks.set(clicks.get() + 1)
+                        })
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .child(div().opacity(0.5).child(cached_box(&button, 100.)))
+                        .child(div().opacity(0.25).child(cached_box(&button, 100.)))
+                        .into_any_element()
+                }))
+            }
+        });
+
+        for frame in 0..2 {
+            let painted = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = &window.rendered_frame.scene.quads;
+                quads
+                    .iter()
+                    .map(|quad| {
+                        (
+                            quad.bounds.origin.y.0 / window.scale_factor(),
+                            quad.background,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                painted,
+                [
+                    (0., crate::red().opacity(0.5).into()),
+                    (100., crate::red().opacity(0.25).into()),
+                ],
+                "frame {frame}"
+            );
+            for y in [50., 150.] {
+                clicks.set(0);
+                let at = point(px(50.), px(y));
+                cx.simulate_mouse_down(at, crate::MouseButton::Left, crate::Modifiers::default());
+                cx.simulate_mouse_up(at, crate::MouseButton::Left, crate::Modifiers::default());
+                assert_eq!(clicks.get(), 1, "a click at {y} in frame {frame}");
+            }
+        }
     }
 
     #[gpui::test]
@@ -16855,8 +17298,7 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn tooltip_stays_out_of_the_client_inset(cx: &mut TestAppContext) {
+    fn window_with_tooltip(cx: &mut TestAppContext) -> &mut crate::VisualTestContext {
         let (_, cx) = cx.add_window_view(|_, _| {
             FnView(Box::new(|_, _| {
                 div()
@@ -16875,6 +17317,65 @@ mod tests {
                     .into_any_element()
             }))
         });
+        cx
+    }
+
+    #[gpui::test]
+    fn tooltip_stays_inside_the_window_as_it_shrinks_and_grows(cx: &mut TestAppContext) {
+        let cx = window_with_tooltip(cx);
+        let large = size(px(1600.), px(1200.));
+        cx.simulate_resize(large);
+        cx.update(|window, _| window.set_client_inset(px(10.)));
+        cx.simulate_mouse_move(
+            point(px(1500.), px(1100.)),
+            None,
+            crate::Modifiers::default(),
+        );
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let original = cx.debug_bounds("tooltip").unwrap();
+        assert_eq!(original.origin, point(px(999.), px(699.)));
+
+        // Moving within the target keeps the tooltip at the position where it opened.
+        cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
+        assert_eq!(cx.debug_bounds("tooltip"), Some(original));
+        for (viewport, expected) in [
+            (size(px(800.), px(600.)), point(px(290.), px(190.))),
+            (size(px(400.), px(300.)), point(px(10.), px(10.))),
+            (large, original.origin),
+        ] {
+            cx.simulate_resize(viewport);
+            assert_eq!(
+                cx.debug_bounds("tooltip"),
+                Some(Bounds::new(expected, original.size))
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn tooltip_respects_a_new_client_inset_at_the_top_left(cx: &mut TestAppContext) {
+        let cx = window_with_tooltip(cx);
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.simulate_mouse_move(point(px(3.), px(4.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("tooltip").unwrap().origin,
+            point(px(4.), px(5.))
+        );
+
+        cx.simulate_mouse_move(point(px(650.), px(500.)), None, crate::Modifiers::default());
+        cx.update(|window, _| window.set_client_inset(px(10.)));
+        cx.simulate_resize(size(px(900.), px(700.)));
+        assert_eq!(
+            cx.debug_bounds("tooltip").unwrap().origin,
+            point(px(10.), px(10.))
+        );
+    }
+
+    #[gpui::test]
+    fn tooltip_stays_out_of_the_client_inset(cx: &mut TestAppContext) {
+        let cx = window_with_tooltip(cx);
         cx.simulate_resize(size(px(800.), px(600.)));
         cx.update(|window, _| window.set_client_inset(px(10.)));
         cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
@@ -16891,24 +17392,7 @@ mod tests {
 
     #[gpui::test]
     fn tooltip_that_fits_neither_side_stays_against_the_far_window_edges(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
-            FnView(Box::new(|_, _| {
-                div()
-                    .id("hover-target")
-                    .size_full()
-                    .tooltip(|_, cx| {
-                        fn_view(cx, |_, _| {
-                            div()
-                                .w(px(500.))
-                                .h(px(400.))
-                                .debug_selector(|| "tooltip".into())
-                                .into_any_element()
-                        })
-                        .into()
-                    })
-                    .into_any_element()
-            }))
-        });
+        let cx = window_with_tooltip(cx);
         cx.simulate_resize(size(px(800.), px(600.)));
         cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
         cx.background_executor.advance_clock(Duration::from_secs(1));
@@ -16920,6 +17404,46 @@ mod tests {
                 size(px(500.), px(400.))
             ))
         );
+    }
+
+    #[gpui::test]
+    fn notified_view_buffers_shrink_after_sustained_low_usage(cx: &mut TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let invalidator = window.invalidator.clone();
+            let capacities = || {
+                let inner = invalidator.inner.borrow();
+                (
+                    inner.notified_views.capacity(),
+                    inner.notified_view_ids.capacity(),
+                )
+            };
+            for id in 1..=4_096 {
+                invalidator.invalidate_view_locally(id.into(), cx);
+            }
+            window.draw(cx).clear(cx);
+            let peak = capacities();
+
+            for frame in 0..63 {
+                let count = if frame == 0 { 28 } else { 1 };
+                for id in 1..=count {
+                    invalidator.invalidate_view_locally(id.into(), cx);
+                }
+                window.draw(cx).clear(cx);
+            }
+            assert_eq!(capacities(), peak);
+
+            invalidator.invalidate_view_locally(1.into(), cx);
+            window.draw(cx).clear(cx);
+            let (views, ids) = capacities();
+            assert!(views == 56 && (56..112).contains(&ids), "{views}, {ids}");
+
+            for id in [2, 1, 2] {
+                invalidator.invalidate_view_locally(id.into(), cx);
+            }
+            let inner = invalidator.inner.borrow();
+            assert_eq!(inner.notified_views, [2.into(), 1.into()]);
+            assert_eq!(inner.notified_view_ids.len(), 2);
+        });
     }
 
     #[gpui::test]

@@ -48,6 +48,7 @@ impl PromptHandle {
         let prompt_view = Rc::new(AnyView::from(view.clone()));
         // Builder может сохранить созданный handle вне окна.
         let response_view = Rc::downgrade(&prompt_view);
+        let prompt_focus = view.focus_handle(cx);
         let response_subscription = cx.subscribe(&view, move |_, response: &PromptResponse, cx| {
             let Some(response_view) = response_view.upgrade() else {
                 return;
@@ -63,12 +64,14 @@ impl PromptHandle {
                         window.refresh();
                         if let Some(previous_focus) = prompt.previous_focus {
                             window.focus(&previous_focus, cx);
+                        } else if prompt_focus.id.contains_focused(window, cx) {
+                            window.blur(cx);
                         }
                     }
                 })
                 .ok();
         });
-        window.focus(&view.focus_handle(cx), cx);
+        window.focus(&prompt_focus, cx);
 
         RenderablePromptHandle {
             _response_subscription: response_subscription,
@@ -133,6 +136,7 @@ impl Render for FallbackPromptRenderer {
             .bg(white())
             .rounded_lg()
             .overflow_hidden()
+            .overflow_y_scroll()
             .p_3()
             .child(
                 div()
@@ -194,8 +198,10 @@ impl Render for FallbackPromptRenderer {
                     .flex_col()
                     .justify_around()
                     .child(
+                        // Shrinks to the window, so that a taller prompt scrolls.
                         div()
                             .w_full()
+                            .min_h_0()
                             .flex()
                             .flex_row()
                             .justify_around()
@@ -254,8 +260,9 @@ mod tests {
     use crate::{
         App, AppContext as _, Context, Empty, EventEmitter, FocusHandle, Focusable,
         InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, PromptLevel,
-        PromptResponse, Render, StatefulInteractiveElement as _, Styled as _, TestAppContext,
-        Window, div, fallback_prompt_renderer, point, px, white,
+        PromptResponse, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement as _,
+        Styled as _, TestAppContext, Window, div, fallback_prompt_renderer, opaque_grey, point, px,
+        white,
     };
     use accesskit::Role;
     use std::{cell::Cell, rc::Rc};
@@ -284,6 +291,53 @@ mod tests {
         let short = prompt_height("detail");
         let long = prompt_height(&"detail ".repeat(100));
         assert!(long > short, "{long:?} <= {short:?}");
+    }
+
+    #[gpui::test]
+    fn fallback_prompt_taller_than_the_window_can_be_answered(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut answer = cx.update(|window, cx| {
+            cx.set_prompt_builder(fallback_prompt_renderer);
+            window.prompt(
+                PromptLevel::Critical,
+                "message",
+                Some(&"detail ".repeat(2000)),
+                &["Ok"],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let button_bounds = |window: &mut Window| {
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .rfind(|quad| quad.border_color == opaque_grey(0.2, 0.5))
+                .map(|quad| quad.bounds.map(|value| px(value.0 / window.scale_factor())))
+        };
+        let viewport_size = cx.update(|window, _| {
+            assert_eq!(button_bounds(window), None);
+            window.viewport_size()
+        });
+
+        let center = point(viewport_size.width / 2., viewport_size.height / 2.);
+        cx.simulate_mouse_move(center, None, Modifiers::default());
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+            ..Default::default()
+        });
+        let button = cx
+            .update(|window, _| button_bounds(window))
+            .expect("the button should scroll into view");
+        assert!(
+            button.bottom() <= viewport_size.height,
+            "{button:?} is outside {viewport_size:?}"
+        );
+        cx.simulate_click(button.center(), Modifiers::default());
+        assert_eq!(answer.try_recv(), Ok(Some(0)));
     }
 
     #[gpui::test]
@@ -416,6 +470,84 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tab_stays_inside_a_custom_prompt(cx: &mut TestAppContext) {
+        use crate::{KeyBinding, ParentElement as _};
+
+        crate::actions!(prompt_tab_test, [Tab, TabPrev]);
+
+        struct View(FocusHandle);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(div().track_focus(&self.0))
+            }
+        }
+
+        struct TabbingPrompt {
+            focus_handle: FocusHandle,
+            buttons: [FocusHandle; 2],
+        }
+
+        impl EventEmitter<PromptResponse> for TabbingPrompt {}
+
+        impl Focusable for TabbingPrompt {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.focus_handle.clone()
+            }
+        }
+
+        impl Render for TabbingPrompt {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .occlude()
+                    .track_focus(&self.focus_handle)
+                    .on_action(|_: &Tab, window, cx| window.focus_next(cx))
+                    .on_action(|_: &TabPrev, window, cx| window.focus_prev(cx))
+                    .children(self.buttons.iter().map(|button| div().track_focus(button)))
+            }
+        }
+
+        let (beneath, buttons) = cx.update(|cx| {
+            let tab_stop = |cx: &mut App| cx.focus_handle().tab_stop(true);
+            (tab_stop(cx), [tab_stop(cx), tab_stop(cx)])
+        });
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("tab", Tab, None),
+                KeyBinding::new("shift-tab", TabPrev, None),
+            ]);
+            let buttons = buttons.clone();
+            cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
+                let prompt = cx.new(|cx| TabbingPrompt {
+                    focus_handle: cx.focus_handle(),
+                    buttons: buttons.clone(),
+                });
+                handle.with_view(prompt, window, cx)
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| View(beneath.clone()));
+        let _answer =
+            cx.update(|window, cx| window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
+        cx.run_until_parked();
+
+        for (keystroke, button) in [
+            ("tab", 0),
+            ("tab", 1),
+            ("tab", 0),
+            ("shift-tab", 1),
+            ("shift-tab", 0),
+            ("shift-tab", 1),
+        ] {
+            cx.simulate_keystrokes(keystroke);
+            cx.update(|window, _| {
+                assert!(!beneath.is_focused(window), "{keystroke} left the prompt");
+                assert!(buttons[button].is_focused(window), "{keystroke}: {button}");
+            });
+        }
+    }
+
+    #[gpui::test]
     fn answering_a_prompt_removes_it_when_nothing_was_focused(cx: &mut TestAppContext) {
         struct KeyboardPrompt(FocusHandle);
 
@@ -450,10 +582,12 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("prompt").is_some());
+        let focus = cx.update(|window, cx| window.focused(cx).unwrap());
 
         cx.simulate_keystrokes("enter");
         assert_eq!(answer.try_recv(), Ok(Some(0)));
         assert!(cx.debug_bounds("prompt").is_none());
+        cx.update(|window, _| assert!(!focus.is_focused(window)));
     }
 
     #[gpui::test]

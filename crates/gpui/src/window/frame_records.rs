@@ -1683,6 +1683,29 @@ impl FrameRecords {
         ControlFlow::Continue(())
     }
 
+    pub(super) fn deferred_groups_match(
+        &self,
+        id: FrameRecordId,
+        mut matches: impl FnMut(DeferredDrawId) -> bool,
+    ) -> bool {
+        if self.outer_groups.is_empty() || self.deferred_draws.is_empty() {
+            return true;
+        }
+        self.walk_sparse_rev(
+            id,
+            |record| &record.prepaint_children,
+            &self.deferred_draws,
+            &mut |_, _, draw| {
+                if matches(*draw) {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            },
+        )
+        .is_continue()
+    }
+
     pub(crate) fn deferred_draws_in(&self, id: FrameRecordId, out: &mut Vec<DeferredDrawId>) {
         if self.deferred_draws.is_empty() {
             return;
@@ -1853,6 +1876,10 @@ impl FrameRecords {
                 };
             }
         }
+    }
+
+    pub(crate) fn has_native_view_hitboxes(&self) -> bool {
+        !self.native_view_hitboxes.is_empty()
     }
 
     /// Syncs native-view hitbox blocking with the native views that survived scene finishing.
@@ -2720,5 +2747,23 @@ mod tests {
             records.finish_frame(prev, &mut freed);
         }
         assert_eq!(records.window_control_hitboxes.capacity(), peak_cap);
+    }
+
+    #[test]
+    fn has_native_view_hitboxes_tracks_live_entries() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        assert!(!records.has_native_view_hitboxes());
+
+        let prev = records.begin_frame();
+        records.begin_prepaint();
+        records.push_native_view_hitbox(NativeViewId::FIRST, 0);
+        records.end_record();
+        records.finish_frame(prev, &mut freed);
+        assert!(records.has_native_view_hitboxes());
+
+        let prev = records.begin_frame();
+        records.finish_frame(prev, &mut freed);
+        assert!(!records.has_native_view_hitboxes());
     }
 }

@@ -128,6 +128,75 @@ fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
 }
 
 #[test]
+fn title_bar_tab_drag_holds_the_capture_until_release() -> anyhow::Result<()> {
+    use gpui::{
+        AppContext, Context, Empty, InteractiveElement, IntoElement, ParentElement, Render,
+        StatefulInteractiveElement, Styled, WindowControlArea, div,
+    };
+
+    struct TitleBar;
+    impl Render for TitleBar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .window_control_area(WindowControlArea::Drag)
+                .child(
+                    div()
+                        .id("tab")
+                        .size_full()
+                        // Without this, Windows moves the window instead.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_drag((), |_, _, _, cx| cx.new(|_| Empty)),
+                )
+        }
+    }
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (captured, dragging, released, dropped) = inspect_window_on(
+        platform,
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            cx.update(|window, cx| {
+                window.replace_root(cx, |_, _| TitleBar);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            let mut press = POINT { x: 32, y: 32 };
+            // SAFETY: The test HWND is live and press is writable.
+            unsafe { ClientToScreen(hwnd, &mut press).ok().unwrap() };
+            let press = LPARAM((press.x as u16 as u32 | (press.y as u32) << 16) as isize);
+            let outside = LPARAM(-32i16 as u16 as isize | (32 << 16));
+            let held = WPARAM(MK_LBUTTON.0 as usize);
+
+            // SAFETY: The HWND belongs to this UI thread and the messages carry only integers.
+            let captured = unsafe {
+                let caption = Some(WPARAM(HTCAPTION as usize));
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, caption, Some(press));
+                GetCapture() == hwnd
+            };
+            // With the capture, Windows reports the pointer outside the window as client messages.
+            // SAFETY: As above.
+            unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, Some(held), Some(outside)) };
+            let dragging = cx.update(|_, cx| cx.has_active_drag()).unwrap();
+            // SAFETY: As above.
+            let released = unsafe {
+                SendMessageW(hwnd, WM_LBUTTONUP, None, Some(outside));
+                GetCapture().is_invalid()
+            };
+            let dropped = !cx.update(|_, cx| cx.has_active_drag()).unwrap();
+            (captured, dragging, released, dropped)
+        },
+    )?;
+    assert!(
+        captured,
+        "a drag from the title bar stops at the window edge"
+    );
+    assert!(dragging && released && dropped);
+    Ok(())
+}
+
+#[test]
 fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
     use gpui::{
         AppContext, Context, Empty, InteractiveElement, IntoElement, Render,
@@ -276,16 +345,18 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     let (events, height) = with_custom_title_bar(|window, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
-        let lines = &inner
-            .system_settings()
-            .mouse_wheel_settings
-            .wheel_scroll_lines;
+        let settings = &inner.system_settings().mouse_wheel_settings;
+        settings.wheel_scroll_chars.set(5);
         let events = Rc::new(RefCell::new(Vec::new()));
         inner.state.callbacks.input.set(Some(Box::new({
             let events = events.clone();
             move |event| {
                 if let PlatformInput::Scroll(event) = event {
-                    events.borrow_mut().push(event.delta);
+                    events.borrow_mut().push((
+                        event.delta,
+                        event.modifiers.shift,
+                        event.modifiers.control,
+                    ));
                 }
                 DispatchEventResult {
                     propagate: false,
@@ -293,20 +364,31 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
                 }
             }
         })));
-        for (setting, delta) in [(u32::MAX, 120i16), (u32::MAX, -60), (3, 60), (0, 120)] {
-            lines.set(setting);
-            let wheel = WPARAM((delta as u16 as usize) << 16);
+        for (message, setting, delta, flags) in [
+            (WM_MOUSEWHEEL, u32::MAX, 120i16, 0),
+            (WM_MOUSEWHEEL, u32::MAX, -60, 0),
+            (WM_MOUSEWHEEL, 3, 60, MK_CONTROL.0),
+            (WM_MOUSEWHEEL, 0, 120, 0),
+            (WM_MOUSEWHEEL, u32::MAX, 60, MK_SHIFT.0),
+            (WM_MOUSEHWHEEL, 3, 120, (MK_CONTROL | MK_SHIFT).0),
+            (WM_MOUSEHWHEEL, 3, -60, 0),
+        ] {
+            settings.wheel_scroll_lines.set(setting);
+            let wheel = WPARAM(((delta as u16 as usize) << 16) | flags as usize);
             // SAFETY: Only the hidden test window receives the packed wheel delta.
-            unsafe { SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel), Some(LPARAM(0))) };
+            unsafe { SendMessageW(hwnd, message, Some(wheel), Some(LPARAM(0))) };
         }
         (events.take(), window.viewport_size().height)
     })?;
     assert!(height > px(0.));
     let [
-        ScrollDelta::Pixels(up),
-        ScrollDelta::Pixels(down),
-        ScrollDelta::Lines(lines),
-        ScrollDelta::Lines(disabled),
+        (ScrollDelta::Pixels(up), false, false),
+        (ScrollDelta::Pixels(down), false, false),
+        (ScrollDelta::Lines(lines), false, true),
+        (ScrollDelta::Lines(disabled), false, false),
+        (ScrollDelta::Lines(shifted), true, false),
+        (ScrollDelta::Lines(horizontal), true, true),
+        (ScrollDelta::Lines(reverse), false, false),
     ] = events.as_slice()
     else {
         panic!("unexpected wheel events: {events:?}")
@@ -315,6 +397,9 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     assert_eq!(*down, point(px(0.), height * -0.5));
     assert_eq!(*lines, point(0., 1.5));
     assert_eq!(*disabled, point(0., 0.));
+    assert_eq!(*shifted, point(2.5, 0.));
+    assert_eq!(*horizontal, point(-5., 0.));
+    assert_eq!(*reverse, point(2.5, 0.));
     Ok(())
 }
 

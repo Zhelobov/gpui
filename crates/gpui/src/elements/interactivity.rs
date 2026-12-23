@@ -2582,7 +2582,7 @@ impl Interactivity {
                         .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
-                self.paint_hover_group_handler(window, cx);
+                self.paint_hover_group_handler(element_state.as_deref(), window, cx);
 
                 if style.visibility == Visibility::Hidden {
                     // A hover or an active style can show the element, or be what hides it.
@@ -3155,7 +3155,9 @@ impl Interactivity {
                             let press = pending_mouse_down.take();
                             // Сбрасываем нажатие и вне hitbox, чтобы переместившийся элемент не начал drag.
                             // См. https://github.com/zed-industries/zed/issues/24600
-                            if is_current && hitbox.is_hovered(window) {
+                            // Drawing a frame ends the press once a drag starts, but the release
+                            // can come before that frame.
+                            if is_current && !cx.has_active_drag() && hitbox.is_hovered(window) {
                                 captured_mouse_down = press.map(|press| press.event);
                             }
                             window.refresh();
@@ -3225,14 +3227,27 @@ impl Interactivity {
                 window.on_mouse_event({
                     let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
-                    move |_: &MouseMoveEvent, phase, window, cx| {
-                        let is_hovered = has_mouse_down.borrow().is_none()
+                    let is_hovered = move |window: &Window, cx: &App| {
+                        has_mouse_down.borrow().is_none()
                             && !cx.has_active_drag()
-                            && hover_listener_mode.is_hovered(&hitbox, window);
+                            && hover_listener_mode.is_hovered(&hitbox, window)
+                    };
+                    move |_: &MouseMoveEvent, phase, window, cx| {
+                        let is_hovered_now = is_hovered(window, cx);
                         // Hover ends in the capture phase, because the element that is hovered now
                         // can stop the propagation of the event.
-                        if phase == DispatchPhase::Bubble || !is_hovered {
-                            update_hover(is_hovered, window, cx);
+                        if phase == DispatchPhase::Bubble || !is_hovered_now {
+                            update_hover(is_hovered_now, window, cx);
+                        } else if !*was_hovered.borrow() {
+                            // A child can stop the event too, so start hover after the dispatch
+                            // unless the bubble phase gets here first.
+                            let update_hover = update_hover.clone();
+                            let is_hovered = is_hovered.clone();
+                            window.defer(cx, move |window, cx| {
+                                if is_hovered(window, cx) {
+                                    update_hover(true, window, cx);
+                                }
+                            });
                         }
                     }
                 });
@@ -3412,13 +3427,16 @@ impl Interactivity {
         }
     }
 
-    fn paint_hover_group_handler(&self, window: &mut Window, cx: &mut App) {
-        let group_hitbox = self
-            .group_hover_style
-            .as_ref()
-            .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, window, cx));
-
-        if let Some(group_hitbox) = group_hitbox {
+    fn paint_hover_group_handler(
+        &self,
+        element_state: Option<&InteractiveElementState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(group_hover) = &self.group_hover_style else {
+            return;
+        };
+        if let Some(group_hitbox) = GroupHitboxes::get(&group_hover.group, window, cx) {
             let was_hovered = group_hitbox.is_hovered(window);
             let current_view = window.current_view();
             window.on_hover_input(move |window, cx| {
@@ -3427,6 +3445,12 @@ impl Interactivity {
                     cx.notify(current_view);
                 }
             });
+        } else if let Some(hover) = element_state.and_then(|state| state.hover_state.as_ref())
+            && hover.borrow().group
+        {
+            hover.borrow_mut().group = false;
+            let current_view = window.current_view();
+            window.defer(cx, move |_, cx| cx.notify(current_view));
         }
     }
 
@@ -3588,7 +3612,9 @@ impl Interactivity {
                     GroupHitboxes::get(&group_hover.group, window, cx)
                 {
                     !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
-                } else if let Some(element_state) = element_state {
+                } else if !window.invalidator.is_paint()
+                    && let Some(element_state) = element_state
+                {
                     !window.last_input_was_touch()
                         && !window.last_input_was_keyboard()
                         && !window.pointer_left
@@ -5396,6 +5422,61 @@ mod tests {
 
     // macOS reports a release as the right button when Control is down, whatever was pressed.
     #[gpui::test]
+    fn a_drag_released_before_the_next_frame_does_not_click(cx: &mut TestAppContext) {
+        struct Row(Rc<Cell<usize>>);
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("row")
+                    .size(px(50.))
+                    .on_drag(0_u32, |_, _, _, cx| cx.new(|_| crate::Empty))
+                    .child(
+                        div()
+                            .id("button")
+                            .size_full()
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Row(clicks.clone()));
+        for distance in [1., 10.] {
+            // One update draws only at its end, like a slow frame.
+            cx.update(|window, cx| {
+                let start = point(px(10.), px(10.));
+                let end = point(px(10. + distance), px(10.));
+                let button = MouseButton::Left;
+                for event in [
+                    MouseDownEvent {
+                        button,
+                        position: start,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    MouseMoveEvent {
+                        position: end,
+                        pressed_button: Some(button),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    MouseUpEvent {
+                        button,
+                        position: end,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                ] {
+                    window.dispatch_event(event, cx);
+                }
+            });
+            assert_eq!(clicks.get(), 1, "moved by {distance}");
+        }
+    }
+
+    #[gpui::test]
     fn release_reported_as_an_unpressed_button_completes_the_click(cx: &mut TestAppContext) {
         struct Button(Rc<Cell<usize>>);
 
@@ -5713,6 +5794,10 @@ mod tests {
         other.update(|window, _| window.refresh());
         assert!(other.debug_bounds("preview").is_none());
 
+        other.simulate_event(FileDropEvent::Exited);
+        assert!(source.update(|_, cx| cx.has_active_drag()));
+        assert!(source.debug_bounds("preview").is_some());
+
         // The preview follows the pointer into a window that receives it.
         other.simulate_mouse_move(
             point(px(30.), px(30.)),
@@ -5721,6 +5806,9 @@ mod tests {
         );
         assert!(other.debug_bounds("preview").is_some());
         assert!(source.debug_bounds("preview").is_none());
+
+        source.simulate_event(FileDropEvent::Exited);
+        assert!(other.debug_bounds("preview").is_some());
     }
 
     #[gpui::test]
@@ -5758,6 +5846,40 @@ mod tests {
         cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
         cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
         assert_eq!(*drops.borrow(), [("first", 7), ("second", 7)]);
+    }
+
+    #[gpui::test]
+    fn removing_a_group_restores_the_hidden_child_layout(cx: &mut TestAppContext) {
+        struct Row {
+            grouped: bool,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(100.))
+                    .when(self.grouped, |row| row.group("row"))
+                    .child(
+                        div()
+                            .id("badge")
+                            .debug_selector(|| "badge".into())
+                            .size(px(20.))
+                            .invisible()
+                            .group_hover("row", |style| style.visible().size(px(40.))),
+                    )
+            }
+        }
+
+        let (row, cx) = cx.add_window_view(|_, _| Row { grouped: true });
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("badge").unwrap().size.width, px(40.));
+        row.update(cx, |row, cx| {
+            row.grouped = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("badge").unwrap().size.width, px(20.));
     }
 
     struct GroupHoverTestView {
@@ -6413,6 +6535,43 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true]);
         cx.simulate_mouse_move(point(px(30.), px(10.)), None, Modifiers::none());
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    #[gpui::test]
+    fn hover_listener_starts_when_a_child_stops_propagation(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<(&'static str, bool)>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let transitions = self.0.clone();
+                    move |is_hovered: &bool, _: &mut Window, _: &mut App| {
+                        transitions.borrow_mut().push((name, *is_hovered))
+                    }
+                };
+                div()
+                    .flex()
+                    .child(
+                        div().id("card").on_hover(record("card")).child(
+                            div()
+                                .size(px(20.))
+                                .on_mouse_move(|_, _, cx| cx.stop_propagation()),
+                        ),
+                    )
+                    .child(div().id("next").size(px(20.)).on_hover(record("next")))
+            }
+        }
+
+        let transitions = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| View(transitions.clone()));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(transitions.take(), [("card", true)]);
+        cx.simulate_mouse_move(point(px(11.), px(10.)), None, Modifiers::none());
+        assert_eq!(transitions.take(), []);
+        cx.simulate_mouse_move(point(px(30.), px(10.)), None, Modifiers::none());
+        assert_eq!(transitions.take(), [("card", false), ("next", true)]);
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(transitions.take(), [("next", false), ("card", true)]);
     }
 
     #[gpui::test]
@@ -7554,6 +7713,46 @@ mod tests {
         assert!(cx.debug_bounds("tooltip").is_none(), "shown over the menu");
     }
 
+    #[gpui::test]
+    fn pending_tooltip_describes_the_element_when_it_is_shown(cx: &mut TestAppContext) {
+        struct Tooltip(&'static str);
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = self.0;
+                div().size(px(10.)).debug_selector(move || text.into())
+            }
+        }
+
+        struct Player {
+            action: &'static str,
+        }
+
+        impl Render for Player {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let action = self.action;
+                div()
+                    .id("toggle")
+                    .size(px(50.))
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(action)).into())
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Player { action: "play" });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
+        view.update(cx, |view, cx| {
+            view.action = "pause";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("play").is_none());
+        assert!(cx.debug_bounds("pause").is_some());
+    }
+
     #[test]
     fn pending_hoverable_tooltip_does_not_show_after_target_moves() {
         let (mut test_app, any_window, captured_active_tooltip) = create_tooltip_owner_test(None);
@@ -7625,6 +7824,92 @@ mod tests {
             .unwrap();
 
         assert!(active_tooltip.borrow().is_none());
+    }
+
+    #[gpui::test]
+    fn hoverable_tooltip_follows_the_pointer_when_its_element_is_not_painted(
+        cx: &mut TestAppContext,
+    ) {
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(200.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div().group("row").w(px(100.)).h(px(50.)).child(
+                        div()
+                            .invisible()
+                            .group_hover("row", |style| style.visible())
+                            .child(
+                                div()
+                                    .id("button")
+                                    .size(px(50.))
+                                    .hoverable_tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                            ),
+                    ),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        let move_to = |cx: &mut VisualTestContext, x, y| {
+            cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.run_until_parked();
+        };
+        let is_shown = |cx: &mut VisualTestContext| cx.debug_bounds("tooltip").is_some();
+        let show = |cx: &mut VisualTestContext| {
+            // The first move paints the button, so only the second one reaches it.
+            move_to(cx, 20., 25.);
+            move_to(cx, 25., 25.);
+            wait(cx);
+            assert!(is_shown(cx));
+        };
+
+        // Outside the row, the button isn't painted and has no mouse listeners.
+        show(cx);
+        move_to(cx, 150., 150.);
+        wait(cx);
+        assert!(is_shown(cx));
+        move_to(cx, 400., 400.);
+        wait(cx);
+        let kept_after_leaving = is_shown(cx);
+
+        // The pointer leaves the row before it enters the tooltip.
+        show(cx);
+        move_to(cx, 10., 60.);
+        move_to(cx, 150., 150.);
+        wait(cx);
+        let hidden_under_pointer = !is_shown(cx);
+
+        // The pointer leaves the window from the tooltip.
+        show(cx);
+        move_to(cx, 150., 150.);
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(150.), px(150.)),
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        });
+        wait(cx);
+        let kept_after_window_exit = is_shown(cx);
+
+        assert_eq!(
+            (
+                kept_after_leaving,
+                hidden_under_pointer,
+                kept_after_window_exit
+            ),
+            (false, false, false)
+        );
     }
 
     #[gpui::test]

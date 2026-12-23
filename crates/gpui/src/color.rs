@@ -32,9 +32,9 @@ pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
 pub(crate) fn unpremultiply(color: &mut [u8]) {
     if color[3] > 0 && color[3] < 255 {
         let a = color[3] as f32 / 255.;
-        color[0] = (color[0] as f32 / a) as u8;
-        color[1] = (color[1] as f32 / a) as u8;
-        color[2] = (color[2] as f32 / a) as u8;
+        color[0] = (color[0] as f32 / a).round() as u8;
+        color[1] = (color[1] as f32 / a).round() as u8;
+        color[2] = (color[2] as f32 / a).round() as u8;
     }
 }
 
@@ -377,8 +377,14 @@ mod property {
 }
 
 impl PartialEq for Hsla {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
+        // Match total_cmp for signed zero and NaN payloads without ordering the channels.
+        let Self { h, s, l, a } = self;
+        h.to_bits() == other.h.to_bits()
+            && s.to_bits() == other.s.to_bits()
+            && l.to_bits() == other.l.to_bits()
+            && a.to_bits() == other.a.to_bits()
     }
 }
 
@@ -873,7 +879,9 @@ impl Default for Background {
     }
 }
 
-/// Creates a hash pattern background
+/// Creates a hash pattern background with stripes `width` logical pixels wide and `interval`
+/// apart, both measured along an edge of the box. The pattern repeats without a seam between
+/// stacked boxes whose height is a multiple of `width + interval`.
 pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Background {
     let width_scaled = (width * 255.0) as u32;
     let interval_scaled = (interval * 255.0) as u32;
@@ -887,7 +895,7 @@ pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Backg
     }
 }
 
-/// Creates a checkerboard pattern background
+/// Creates a checkerboard pattern background with squares of `size` logical pixels.
 pub fn checkerboard(color: impl Into<Hsla>, size: f32) -> Background {
     Background {
         tag: BackgroundTag::Checkerboard,
@@ -1007,6 +1015,27 @@ impl Background {
         background
     }
 
+    /// Converts a pattern's lengths from logical to device pixels. Colors and gradients, which
+    /// follow the size of the box, stay as they are.
+    pub(crate) fn scale(&self, factor: f32) -> Self {
+        let mut background = *self;
+        match self.tag {
+            BackgroundTag::Solid | BackgroundTag::LinearGradient => {}
+            BackgroundTag::PatternSlash => {
+                // The width and the interval share a number, as `pattern_slash` encodes them.
+                let encoded = self.gradient_angle_or_pattern_height;
+                let width = (encoded / 65535.).floor();
+                let interval = encoded % 65535.;
+                background.gradient_angle_or_pattern_height =
+                    (width * factor).round() * 65535. + (interval * factor).round();
+            }
+            BackgroundTag::Checkerboard => {
+                background.gradient_angle_or_pattern_height *= factor;
+            }
+        }
+        background
+    }
+
     /// Returns whether the background color is transparent.
     pub fn is_transparent(&self) -> bool {
         match self.tag {
@@ -1043,6 +1072,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn hsla_equality_matches_total_order_for_each_channel() {
+        let values = [0., -0., 0.5, 1., f32::NAN, f32::from_bits(0x7fc0_0001)];
+        for channel in 0..4 {
+            let color = |value| {
+                let mut channels = [0.5; 4];
+                channels[channel] = value;
+                let [h, s, l, a] = channels;
+                Hsla { h, s, l, a }
+            };
+            for left in values.map(color) {
+                for right in values.map(color) {
+                    assert_eq!(
+                        left == right,
+                        left.cmp(&right).is_eq(),
+                        "{left:?}, {right:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_black_to_hsla_preserves_alpha_and_signed_zero() {

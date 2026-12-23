@@ -122,6 +122,13 @@ fn min_size_hint(min_size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
     (min_size.width.0, min_size.height.0)
 }
 
+fn input_region_bounds(rect: Bounds<Pixels>, scale: f32) -> Bounds<DevicePixels> {
+    // Rounding the size separately can leave a gap between adjacent input rectangles.
+    let edge = |value: Pixels| (f32::from(value) * scale).round();
+    Bounds::from_corners(rect.origin.map(edge), rect.bottom_right().map(edge))
+        .map(|value| DevicePixels(value as i32))
+}
+
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
     match edge {
         ResizeEdge::TopLeft => 0,
@@ -1173,10 +1180,13 @@ impl X11Window {
 
 impl X11WindowStatePtr {
     pub(crate) fn should_close(&self) -> bool {
-        let mut cb = self.callbacks.borrow_mut();
-        if let Some(mut should_close) = cb.should_close.take() {
+        let callback = self.callbacks.borrow_mut().should_close.take();
+        if let Some(mut should_close) = callback {
             let result = (should_close)();
-            cb.should_close = Some(should_close);
+            self.callbacks
+                .borrow_mut()
+                .should_close
+                .get_or_insert(should_close);
             result
         } else {
             true
@@ -1261,7 +1271,7 @@ impl X11WindowStatePtr {
             let callback = self.callbacks.borrow_mut().moved.take();
             if let Some(mut fun) = callback {
                 fun();
-                self.callbacks.borrow_mut().moved = Some(fun);
+                self.callbacks.borrow_mut().moved.get_or_insert(fun);
             }
         }
 
@@ -1292,8 +1302,8 @@ impl X11WindowStatePtr {
             }
         }
 
-        let mut callbacks = self.callbacks.borrow_mut();
-        if let Some(fun) = callbacks.close.take() {
+        let callback = self.callbacks.borrow_mut().close.take();
+        if let Some(fun) = callback {
             fun()
         }
     }
@@ -1316,7 +1326,7 @@ impl X11WindowStatePtr {
             request_frame_options.force_render |=
                 std::mem::take(&mut self.state.borrow_mut().redraw_requested);
             fun(request_frame_options);
-            self.callbacks.borrow_mut().request_frame = Some(fun);
+            self.callbacks.borrow_mut().request_frame.get_or_insert(fun);
         }
     }
 
@@ -1327,7 +1337,7 @@ impl X11WindowStatePtr {
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
-            self.callbacks.borrow_mut().input = Some(fun);
+            self.callbacks.borrow_mut().input.get_or_insert(fun);
             if !result.propagate {
                 return;
             }
@@ -1456,7 +1466,7 @@ impl X11WindowStatePtr {
         let callback = self.callbacks.borrow_mut().resize.take();
         if let Some(mut fun) = callback {
             fun(content_size, scale_factor);
-            self.callbacks.borrow_mut().resize = Some(fun);
+            self.callbacks.borrow_mut().resize.get_or_insert(fun);
         }
     }
 
@@ -1470,7 +1480,10 @@ impl X11WindowStatePtr {
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
-            self.callbacks.borrow_mut().active_status_change = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .active_status_change
+                .get_or_insert(fun);
         }
         if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
             adapter.update_window_focus_state(focus);
@@ -1478,6 +1491,7 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn set_hovered(&self, focus: bool) {
+        self.state.borrow_mut().hovered = focus;
         let callback = self.callbacks.borrow_mut().hovered_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1500,7 +1514,10 @@ impl X11WindowStatePtr {
         let callback = self.callbacks.borrow_mut().visibility_change.take();
         if let Some(mut fun) = callback {
             fun(visibility);
-            self.callbacks.borrow_mut().visibility_change = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .visibility_change
+                .get_or_insert(fun);
         }
     }
 
@@ -1513,7 +1530,10 @@ impl X11WindowStatePtr {
         let callback = self.callbacks.borrow_mut().appearance_changed.take();
         if let Some(mut fun) = callback {
             fun();
-            self.callbacks.borrow_mut().appearance_changed = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .appearance_changed
+                .get_or_insert(fun);
         }
     }
 
@@ -1521,7 +1541,10 @@ impl X11WindowStatePtr {
         let callback = self.callbacks.borrow_mut().button_layout_changed.take();
         if let Some(mut fun) = callback {
             fun();
-            self.callbacks.borrow_mut().button_layout_changed = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .button_layout_changed
+                .get_or_insert(fun);
         }
     }
 }
@@ -2131,7 +2154,7 @@ impl PlatformWindow for X11Window {
                 let scale = self.scale_factor();
                 let rectangles = bounds
                     .iter()
-                    .map(|rect| rect.to_device_pixels(scale))
+                    .map(|rect| input_region_bounds(*rect, scale))
                     .filter(|rect| !rect.is_empty())
                     .map(|rect| {
                         Ok(xproto::Rectangle {
@@ -2258,9 +2281,14 @@ impl PlatformWindow for X11Window {
         }
 
         drop(state);
-        let mut callbacks = self.0.callbacks.borrow_mut();
-        if let Some(appearance_changed) = callbacks.appearance_changed.as_mut() {
+        let callback = self.0.callbacks.borrow_mut().appearance_changed.take();
+        if let Some(mut appearance_changed) = callback {
             appearance_changed();
+            self.0
+                .callbacks
+                .borrow_mut()
+                .appearance_changed
+                .get_or_insert(appearance_changed);
         }
     }
 
@@ -2369,6 +2397,62 @@ mod tests {
     use gpui::{point, size};
 
     #[test]
+    #[ignore = "requires an X11 display"]
+    fn hover_state_is_current_during_and_after_notification() {
+        use crate::linux::{LinuxCommon, X11Connection};
+        use gpui::{Empty, GraphicalEnvironment, WindowHandle};
+
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+        let client = X11Connection::attach(
+            event_loop.handle(),
+            Rc::new(RefCell::new(common)),
+            &GraphicalEnvironment::detect(),
+        )
+        .unwrap();
+        let params = WindowParams {
+            window_bounds: WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(100.), px(100.)),
+            )),
+            titlebar: None,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            app_owns_titlebar_drag: false,
+            is_resizable: true,
+            is_minimizable: true,
+            focus: false,
+            show: false,
+            icon: None,
+            display_id: None,
+            app_id: None,
+            window_min_size: None,
+        };
+        let handle = WindowHandle::<Empty>::new(1.into());
+        let window: Rc<dyn PlatformWindow> =
+            client.open_window(handle.into(), params).unwrap().into();
+        let rwh::RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
+            panic!("expected an XCB window");
+        };
+        let state = client.get_window(raw.window.get()).unwrap();
+        let notifications = Rc::new(RefCell::new(Vec::new()));
+        window.on_hover_status_change(Box::new({
+            let window = Rc::downgrade(&window);
+            let notifications = notifications.clone();
+            move |hovered| {
+                assert_eq!(window.upgrade().unwrap().is_hovered(), hovered);
+                notifications.borrow_mut().push(hovered);
+            }
+        }));
+
+        for hovered in [true, false] {
+            state.set_hovered(hovered);
+            assert_eq!(window.is_hovered(), hovered);
+        }
+        assert_eq!(*notifications.borrow(), [true, false]);
+    }
+
+    #[test]
     fn configure_notify_uses_root_coordinates_and_event_size() {
         let event = Bounds::new(Point::new(6, 9), size(600, 450));
         let previous = Point::new(px(10.), px(20.));
@@ -2394,6 +2478,43 @@ mod tests {
         assert_eq!(min_size_hint(min_size, 1.), (400, 300));
         assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
         assert_eq!(min_size_hint(min_size, 2.), (800, 600));
+    }
+
+    #[test]
+    fn adjacent_input_rectangles_share_their_device_edges() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for start in [1., 2., -6.] {
+                let rect = |x, y| {
+                    input_region_bounds(
+                        Bounds::new(point(px(x), px(y)), size(px(5.), px(5.))),
+                        scale,
+                    )
+                };
+                let first = rect(start, start);
+                let next_column = rect(start + 5., start);
+                let next_row = rect(start, start + 5.);
+                assert_eq!(
+                    first.right(),
+                    next_column.left(),
+                    "x at {start}, scale {scale}"
+                );
+                assert_eq!(
+                    first.bottom(),
+                    next_row.top(),
+                    "y at {start}, scale {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_input_rectangles_stay_empty_at_fractional_scales() {
+        for scale in [1.25, 1.5] {
+            for (width, height) in [(0., 8.), (8., 0.), (-1., 8.), (8., -1.)] {
+                let rect = Bounds::new(point(px(-1.), px(5.)), size(px(width), px(height)));
+                assert!(input_region_bounds(rect, scale).is_empty());
+            }
+        }
     }
 
     #[test]
@@ -2454,5 +2575,93 @@ mod tests {
                 "{stage}"
             );
         }
+    }
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn callbacks_can_reenter_x11_window_callbacks() {
+        use crate::linux::{LinuxCommon, X11Connection};
+        use gpui::{Empty, GraphicalEnvironment, WindowHandle};
+
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+        let client = X11Connection::attach(
+            event_loop.handle(),
+            Rc::new(RefCell::new(common)),
+            &GraphicalEnvironment::detect(),
+        )
+        .unwrap();
+        let params = WindowParams {
+            window_bounds: WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(100.), px(100.)),
+            )),
+            titlebar: None,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            app_owns_titlebar_drag: false,
+            is_resizable: true,
+            is_minimizable: true,
+            focus: false,
+            show: false,
+            icon: None,
+            display_id: None,
+            app_id: None,
+            window_min_size: None,
+        };
+        let handle = WindowHandle::<Empty>::new(1.into());
+        let window: Rc<dyn PlatformWindow> =
+            client.open_window(handle.into(), params).unwrap().into();
+        let rwh::RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
+            panic!("expected an XCB window");
+        };
+        let state = client.get_window(raw.window.get()).unwrap();
+
+        let should_close_called = Rc::new(RefCell::new(false));
+        window.on_should_close(Box::new({
+            let window = window.clone();
+            let should_close_called = should_close_called.clone();
+            move || {
+                *should_close_called.borrow_mut() = true;
+                window.on_should_close(Box::new(|| false));
+                true
+            }
+        }));
+        assert!(state.should_close());
+        assert!(*should_close_called.borrow());
+        assert!(!state.should_close());
+
+        let appearance_called = Rc::new(RefCell::new(false));
+        let replacement_appearance_called = Rc::new(RefCell::new(false));
+        window.on_appearance_changed(Box::new({
+            let window = window.clone();
+            let appearance_called = appearance_called.clone();
+            let replacement_appearance_called = replacement_appearance_called.clone();
+            move || {
+                *appearance_called.borrow_mut() = true;
+                window.on_should_close(Box::new(|| false));
+                let replacement_appearance_called = replacement_appearance_called.clone();
+                window.on_appearance_changed(Box::new(move || {
+                    *replacement_appearance_called.borrow_mut() = true;
+                }));
+            }
+        }));
+        window.request_decorations(WindowDecorations::Server);
+        assert!(*appearance_called.borrow());
+        window.request_decorations(WindowDecorations::Server);
+        assert!(*replacement_appearance_called.borrow());
+
+        let state = state;
+
+        let close_called = Rc::new(RefCell::new(false));
+        window.on_close(Box::new({
+            let window = window.clone();
+            let close_called = close_called.clone();
+            move || {
+                *close_called.borrow_mut() = true;
+                window.on_should_close(Box::new(|| false));
+            }
+        }));
+        state.close();
+        assert!(*close_called.borrow());
     }
 }

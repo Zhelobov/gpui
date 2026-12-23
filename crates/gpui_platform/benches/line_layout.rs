@@ -420,6 +420,62 @@ fn styled_fonts(system: &dyn gpui::PlatformTextSystem) -> [gpui::FontId; 2] {
     ]
 }
 
+#[gpui::bench(inputs = ["tiny", "short", "long", "wide", "narrow"], input_name = "styled_reflow", group = "LineLayout")]
+fn styled_reflow(case: &&str, cx: &mut BenchAppContext) {
+    let platform = gpui_platform::current_text_system();
+    let [regular, italic] = styled_fonts(platform.as_ref());
+    assert_ne!(regular, italic);
+    let system = Arc::new(gpui::TextSystem::new(platform));
+    let span = "some words with different lengths ".repeat(if matches!(*case, "tiny" | "short") {
+        1
+    } else {
+        8
+    });
+    let count = if *case == "tiny" { 3 } else { 12 };
+    let text = SharedString::from(span.repeat(count));
+    let runs = (0..count)
+        .map(|i| TextRun {
+            len: span.len(),
+            font: if i % 2 == 0 {
+                font("IBM Plex Sans")
+            } else {
+                font("IBM Plex Sans").italic()
+            },
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let width = match *case {
+        "wide" => 960.,
+        "narrow" => 32.,
+        "tiny" => 144.,
+        _ => 320.,
+    };
+    let batch = || {
+        let window = WindowTextSystem::new(system.clone());
+        let line = window.layout_line(&text, px(12.), &runs, None);
+        assert!(line.runs.len() > 1);
+        let mut previous = usize::MAX;
+        for i in 0..32 {
+            let fitted = window
+                .shape_text(
+                    text.clone(),
+                    px(12.),
+                    &runs,
+                    Some(px(width + i as f32 * 2.)),
+                    None,
+                )
+                .unwrap();
+            assert!(Arc::ptr_eq(&line, &fitted[0].unwrapped_layout));
+            let breaks = fitted[0].wrap_boundaries().len();
+            assert!(breaks > 0 && breaks <= previous);
+            previous = breaks;
+            black_box(fitted);
+        }
+    };
+    batch();
+    cx.bench_iter(|_| batch());
+}
+
 #[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts"], input_name = "styled_line", group = "LineLayout")]
 fn styled_line(case: &&str, cx: &mut BenchAppContext) {
     let system = gpui_platform::current_text_system();
@@ -602,6 +658,62 @@ fn glyph_bounds(case: &&str, cx: &mut BenchAppContext) {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[gpui::bench(inputs = ["grayscale", "cleartype", "emoji", "interleaved", "pixels-only"], input_name = "raster", group = "LineLayout")]
+fn glyph_raster(case: &&str, cx: &mut BenchAppContext) {
+    let system = gpui_platform::current_text_system();
+    let emoji = *case == "emoji";
+    let font_id = system
+        .font_id(&font(if emoji { "Segoe UI Emoji" } else { "Segoe UI" }))
+        .unwrap();
+    let glyphs: Vec<_> = if emoji {
+        "😀🙂😂😎😴😺🥰🚀🏆🍎👀👻".chars().collect()
+    } else {
+        ('!'..='~').collect()
+    };
+    let entries: Vec<_> = (0..256)
+        .map(|i| {
+            let params = gpui::RenderGlyphParams {
+                font_id,
+                glyph_id: system
+                    .glyph_for_char(font_id, glyphs[i % glyphs.len()])
+                    .unwrap(),
+                font_size: px(15. + (i / glyphs.len()) as f32 * 0.25),
+                scale_factor: 1.5,
+                subpixel_variant: point((i % 4) as u8, 0),
+                is_emoji: emoji,
+                subpixel_rendering: *case == "cleartype",
+                dilation: 0,
+            };
+            let bounds = system.glyph_raster_bounds(&params).unwrap();
+            assert!(!bounds.is_empty());
+            let (size, bytes) = system.rasterize_glyph(&params, bounds).unwrap();
+            assert_eq!(size, bounds.size);
+            assert!(bytes.iter().any(|b| *b != 0));
+            (params, bounds)
+        })
+        .collect();
+    cx.bench_iter(|_| {
+        for pair in entries.chunks_exact(2) {
+            if *case == "interleaved" {
+                let first = system.glyph_raster_bounds(&pair[0].0).unwrap();
+                let second = system.glyph_raster_bounds(&pair[1].0).unwrap();
+                black_box(system.rasterize_glyph(&pair[0].0, first).unwrap());
+                black_box(system.rasterize_glyph(&pair[1].0, second).unwrap());
+            } else {
+                for (params, measured) in pair {
+                    let bounds = if *case == "pixels-only" {
+                        *measured
+                    } else {
+                        system.glyph_raster_bounds(params).unwrap()
+                    };
+                    black_box(system.rasterize_glyph(params, bounds).unwrap());
+                }
+            }
+        }
+    });
+}
+
 #[gpui::bench(inputs = ["label", "paragraph", "wrapped"], input_name = "visual_caret", group = "LineLayout")]
 fn visual_caret(case: &&str, cx: &mut BenchAppContext) {
     use gpui::{VisualCaretDirection, WrapAffinity};
@@ -670,9 +782,15 @@ gpui::bench_group!(
     query,
     visual_caret,
     rtl_caret,
+    styled_reflow,
     styled_line,
     styled_paragraphs,
     styled_bidi,
     glyph_bounds
 );
+#[cfg(target_os = "windows")]
+gpui::bench_group!(direct_write, glyph_raster);
+#[cfg(target_os = "windows")]
+gpui::bench_main!(benches, direct_write);
+#[cfg(not(target_os = "windows"))]
 gpui::bench_main!(benches);

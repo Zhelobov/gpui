@@ -1118,6 +1118,8 @@ pub struct App {
     // below is plain data, the drop order is insignificant here
     pending_notifications: FxHashSet<EntityId>,
     pending_global_notifications: TypeIdHashSet,
+    /// Every notification and effect so far, counted before any dedup, for [`App::changes_told`].
+    changes_told: u64,
     restart_path: Option<PathBuf>,
     restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
@@ -1125,6 +1127,7 @@ pub struct App {
     pub(crate) prompt_builder: Option<PromptBuilder>,
     window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
+    last_access_window: Option<WindowId>,
     current_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
@@ -1226,9 +1229,11 @@ impl App {
                 pending_effects: VecDeque::new(),
                 pending_notifications: FxHashSet::default(),
                 pending_global_notifications: Default::default(),
+                changes_told: 0,
                 observers: SubscriberSet::new(),
                 tracked_entities: FxHashMap::default(),
                 window_invalidators_by_entity: FxHashMap::default(),
+                last_access_window: None,
                 current_window_by_entity: FxHashMap::default(),
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
@@ -1477,7 +1482,8 @@ impl App {
         let mut futures: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
 
         for observer in self.quit_observers.remove() {
-            futures.push(observer(self));
+            // An update holds back effects while a handler has a global leased.
+            futures.push(self.update(observer));
         }
 
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1494,7 +1500,8 @@ impl App {
 
         self.windows.clear();
         self.window_handles.clear();
-        self.flush_effects();
+        // Release listeners run during this flush and can update globals and entities.
+        self.update(Self::flush_effects);
         self.quitting = true;
 
         let futures = futures::future::join_all(futures);
@@ -1710,32 +1717,58 @@ impl App {
         invalidator: WindowInvalidator,
     ) {
         let entities = self.entities.take_accessed();
-        let mut tracked_entities =
-            std::mem::take(self.tracked_entities.entry(window_handle.id).or_default());
-        for entity in tracked_entities.iter() {
-            if !entities.contains(entity) {
-                self.remove_window_invalidator(*entity, window_handle.id);
+        let id = window_handle.id;
+        let same_window = self.last_access_window == Some(id);
+        let tracked = self.tracked_entities.entry(id).or_default();
+        let invalidators = &mut self.window_invalidators_by_entity;
+        tracked.retain(|entity| {
+            if entities.contains(entity) {
+                return true;
+            }
+            Self::remove_window_invalidator(invalidators, *entity, id);
+            false
+        });
+
+        let mut subscribe = |entity| {
+            invalidators
+                .entry(entity)
+                .or_default()
+                .insert(id, invalidator.clone());
+        };
+        // After retain, tracked is a subset of entities. Equal lengths rule out additions.
+        if tracked.len() == entities.len() {
+            if !same_window {
+                for &entity in &entities {
+                    self.current_window_by_entity.insert(entity, id);
+                }
+            }
+        } else if tracked.is_empty() {
+            tracked.clone_from(&entities);
+            for &entity in &entities {
+                subscribe(entity);
+                self.current_window_by_entity.insert(entity, id);
+            }
+        } else {
+            tracked.reserve(entities.len() - tracked.len());
+            for &entity in &entities {
+                if tracked.insert(entity) {
+                    subscribe(entity);
+                } else if same_window {
+                    continue;
+                }
+                self.current_window_by_entity.insert(entity, id);
             }
         }
-        for entity in entities.iter() {
-            self.window_invalidators_by_entity
-                .entry(*entity)
-                .or_default()
-                .insert(window_handle.id, invalidator.clone());
-            self.current_window_by_entity
-                .insert(*entity, window_handle.id);
-        }
-        tracked_entities.clear();
-        tracked_entities.extend(entities.iter().copied());
-        self.tracked_entities
-            .insert(window_handle.id, tracked_entities);
+        self.last_access_window = Some(id);
         self.entities.restore_accessed(entities);
     }
 
-    fn remove_window_invalidator(&mut self, entity: EntityId, window_id: WindowId) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            self.window_invalidators_by_entity.entry(entity)
-        {
+    fn remove_window_invalidator(
+        invalidators: &mut FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
+        entity: EntityId,
+        window_id: WindowId,
+    ) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = invalidators.entry(entity) {
             entry.get_mut().remove(&window_id);
             if entry.get().is_empty() {
                 entry.remove();
@@ -1818,7 +1851,10 @@ impl App {
 
     /// Returns a handle to the window that is currently focused at the platform level, if one exists.
     pub fn active_window(&self) -> Option<AnyWindowHandle> {
-        self.platform.active_window()
+        // Во время on_window_closed платформа ещё может считать закрытое окно активным.
+        self.platform
+            .active_window()
+            .filter(|window| self.windows.contains_key(window.window_id()))
     }
 
     /// Returns the display containing the window that is currently focused at the platform level.
@@ -2501,7 +2537,14 @@ impl App {
         self.svg_renderer.clone()
     }
 
+    /// How many notifications and effects the app has had so far. Two readings
+    /// that differ mean the app was told of a change between them, by anyone.
+    pub(crate) fn changes_told(&self) -> u64 {
+        self.changes_told
+    }
+
     pub(crate) fn push_effect(&mut self, effect: Effect) {
+        self.changes_told += 1;
         match &effect {
             Effect::Notify { emitter } => {
                 if !self.pending_notifications.insert(*emitter) {
@@ -2690,6 +2733,8 @@ impl App {
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
         if let Some(id) = window.filter(|id| self.windows.contains_key(*id)) {
+            // The queued effect may run after another window already drew this entity.
+            self.last_access_window = None;
             self.current_window_by_entity.insert(entity.entity_id(), id);
         }
 
@@ -2745,6 +2790,21 @@ impl App {
             .unwrap_or(fallback);
         self.update_window_id(window_id, |_, window, cx| f(window, cx))
             .ok()
+    }
+
+    /// Runs `f` in `window`, or in the entity's current window once `window` has closed.
+    pub(crate) fn with_window_until_closed<R>(
+        &mut self,
+        window: WindowId,
+        entity_id: EntityId,
+        f: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        if self.windows.contains_key(window) {
+            self.update_window_id(window, |_, window, cx| f(window, cx))
+                .ok()
+        } else {
+            self.with_window(entity_id, f)
+        }
     }
 
     fn ensure_window(&mut self, entity_id: EntityId, window: WindowId) {
@@ -3433,6 +3493,7 @@ impl App {
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
+        self.changes_told += 1;
         // An asset may finish loading after its view is gone. Snapshot the
         // windows still showing the entity without recreating its entry.
         let live_invalidators: SmallVec<[WindowInvalidator; 2]> = self
@@ -3562,9 +3623,14 @@ impl App {
                     cx.close_drag_window(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
+                    cx.last_access_window = None;
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
                         for entity_id in tracked {
-                            cx.remove_window_invalidator(entity_id, window_id);
+                            App::remove_window_invalidator(
+                                &mut cx.window_invalidators_by_entity,
+                                entity_id,
+                                window_id,
+                            );
                         }
                     }
                     // `tracked_entities` covers only the last frame, so check every entity.
@@ -3955,12 +4021,79 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, DisplayId, Empty, Entity, EventEmitter, FallbackFontClass,
-        IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse, TestAppContext,
-        Window, WindowOptions,
+        AppContext, BorrowAppContext, Context, DisplayId, Empty, Entity, EventEmitter,
+        FallbackFontClass, IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse,
+        TestAppContext, Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
+
+    #[gpui::test]
+    fn frame_accesses_follow_the_last_window_and_invalidate_both(cx: &mut TestAppContext) {
+        let a = cx.add_window(|_, _| Empty);
+        let b = cx.add_window(|_, _| Empty);
+        let root = b.entity(cx).unwrap().entity_id();
+        assert!(cx.read(|cx| cx.tracked_entities[&b.window_id()].contains(&root)));
+        let other = cx.new(|_| ());
+        let replacement = cx.new(|_| ());
+        let frame =
+            |cx: &mut super::App, window: crate::AnyWindowHandle, ids: &[crate::EntityId]| {
+                cx.entities.clear_accessed();
+                cx.entities.extend_accessed(ids.iter().copied());
+                let invalidator = cx.windows[window.id].as_ref().unwrap().invalidator.clone();
+                cx.record_frame_entity_accesses(window, invalidator);
+                assert_eq!(
+                    cx.tracked_entities[&window.id],
+                    ids.iter().copied().collect()
+                );
+            };
+        let model = cx.update(|cx| {
+            let model = a.update(cx, |_, _, cx| cx.new(|_| ())).unwrap();
+            frame(cx, b.into(), &[model.entity_id()]);
+            model
+        });
+        let id = model.entity_id();
+        let current = |cx: &mut super::App| cx.with_window(id, |w, _| w.window_handle());
+        cx.update(|cx| {
+            assert_eq!(current(cx), Some(a.into()));
+            frame(cx, b.into(), &[id]);
+            assert_eq!(current(cx), Some(b.into()));
+            frame(cx, a.into(), &[id, other.entity_id()]);
+            frame(cx, a.into(), &[id, other.entity_id()]);
+            frame(cx, a.into(), &[id, replacement.entity_id()]);
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .contains_key(&other.entity_id())
+            );
+            let counts = |cx: &super::App| {
+                [a, b].map(|w| {
+                    cx.windows[w.window_id()]
+                        .as_ref()
+                        .unwrap()
+                        .invalidator
+                        .update_count()
+                })
+            };
+            let before = counts(cx);
+            cx.notify(id);
+            assert_eq!(counts(cx), before.map(|n| n + 1));
+            frame(cx, a.into(), &[other.entity_id()]);
+            assert_eq!(cx.window_invalidators_by_entity[&id].len(), 1);
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .contains_key(&replacement.entity_id())
+            );
+            assert_eq!(current(cx), Some(a.into()));
+            a.update(cx, |_, w, _| w.remove_window()).unwrap();
+            assert_eq!(cx.last_access_window, None);
+            assert_eq!(current(cx), Some(b.into()));
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .contains_key(&other.entity_id())
+            );
+            assert!(cx.window_invalidators_by_entity[&id].contains_key(&b.window_id()));
+        });
+    }
 
     #[gpui::test]
     fn creation_observers_share_the_entity_until_delivery_ends(cx: &mut TestAppContext) {
@@ -4334,6 +4467,39 @@ mod test {
     }
 
     #[gpui::test]
+    fn active_window_excludes_the_window_being_reported_closed(cx: &mut TestAppContext) {
+        let active = cx.add_window(|_, _| Empty);
+        let background = cx.add_window(|_, _| Empty);
+        active
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                assert_eq!(cx.active_window(), Some(active.into()));
+            })
+            .unwrap();
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.on_window_closed(move |cx, id| {
+                observed.borrow_mut().push((id, cx.active_window()));
+            })
+        });
+
+        background
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(
+            observed.take(),
+            [(background.window_id(), Some(active.into()))]
+        );
+
+        active
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(observed.take(), [(active.window_id(), None)]);
+    }
+
+    #[gpui::test]
     fn window_closed_from_a_window_closed_observer_is_reported(cx: &mut TestAppContext) {
         let first = cx.add_window(|_, _| Empty);
         let second = cx.add_window(|_, _| Empty);
@@ -4605,6 +4771,54 @@ mod test {
     }
 
     #[gpui::test]
+    fn global_and_release_callbacks_follow_their_entity_after_its_window_closes(
+        cx: &mut TestAppContext,
+    ) {
+        struct Setting;
+        impl crate::Global for Setting {}
+
+        struct Panel(Vec<(&'static str, crate::AnyWindowHandle)>);
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Empty
+            }
+        }
+
+        let first = cx.add_window(|_, _| Empty);
+        let panel = cx.new(|_| Panel(Vec::new()));
+        let item = cx.new(|_| ());
+        let _subscriptions = first
+            .update(cx, |_, window, cx| {
+                panel.update(cx, |_, cx| {
+                    [
+                        cx.observe_global_in::<Setting>(window, |panel, window, _| {
+                            panel.0.push(("observe_global_in", window.window_handle()));
+                        }),
+                        cx.observe_release_in(&item, window, |panel, _, window, _| {
+                            panel.0.push(("observe_release_in", window.window_handle()));
+                        }),
+                    ]
+                })
+            })
+            .unwrap();
+        let second = cx
+            .update(|cx| cx.open_window_sync(WindowOptions::default(), |_, _| panel.clone()))
+            .unwrap();
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        cx.update(|cx| cx.set_global(Setting));
+        drop(item);
+        cx.update(|_| ());
+
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.0.clone()),
+            ["observe_global_in", "observe_release_in"].map(|name| (name, second.into()))
+        );
+    }
+
+    #[gpui::test]
     fn active_display_is_available_during_window_update(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
         window
@@ -4614,6 +4828,44 @@ mod test {
                 assert_eq!(Some(display.id()), window.display_id());
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    fn quit_callbacks_can_update_entities_inside_a_global_update(cx: &mut TestAppContext) {
+        struct Store(Entity<()>);
+        impl crate::Global for Store {}
+
+        fn notify_stored_entity(cx: &mut crate::App) {
+            cx.update_global(|store: &mut Store, cx| store.0.update(cx, |_, cx| cx.notify()));
+        }
+
+        let window = cx.add_window(|_, _| Empty);
+        let reads = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let entity = cx.new(|_| ());
+            cx.observe(&entity, {
+                let reads = reads.clone();
+                move |_, cx| {
+                    cx.global::<Store>();
+                    reads.set(reads.get() + 1);
+                }
+            })
+            .detach();
+            cx.set_global(Store(entity));
+            let root = window.entity(cx).unwrap();
+            cx.observe_release(&root, |_, cx| notify_stored_entity(cx))
+                .detach();
+            cx.on_app_quit(|cx| {
+                notify_stored_entity(cx);
+                async {}
+            })
+            .detach();
+        });
+
+        cx.quit();
+
+        // Once from the quit handler and once from releasing the root view.
+        assert_eq!(reads.get(), 2);
     }
 
     #[gpui::test]

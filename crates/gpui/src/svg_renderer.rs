@@ -381,14 +381,17 @@ impl ParsedSvg {
             requested_size
         };
         let pixmap = rasterize_tree(&self.tree, SvgSize::ExactSize(sample_size), MAX_SIZE)?;
-        let mut bytes = if supersample {
-            downsample_premultiplied(pixmap.data(), pixmap.width() as usize)
+        let bytes = if supersample {
+            downsample_to_premultiplied_bgra(pixmap.data(), pixmap.width() as usize)
         } else {
-            pixmap.take()
+            let mut bytes = pixmap.take();
+            for pixel in bytes.as_chunks_mut::<4>().0 {
+                let rgba = u32::from_le_bytes(*pixel);
+                *pixel =
+                    ((rgba & 0xff00_ff00) | (rgba.rotate_left(16) & 0x00ff_00ff)).to_le_bytes();
+            }
+            bytes
         };
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
         Ok((requested_size, bytes))
     }
 }
@@ -432,7 +435,7 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
 ///
 /// Averaging premultiplied values weighs each color by its coverage, so transparent pixels
 /// don't darken the edge and two colors separated by a gap don't muddy each other.
-fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
+fn downsample_to_premultiplied_bgra(rgba: &[u8], width: usize) -> Vec<u8> {
     const { assert!(SMOOTH_SVG_SCALE_FACTOR == 2.) }
     let row = width * 4;
     let mut out = vec![0; rgba.len() / 4];
@@ -455,7 +458,7 @@ fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
             let ga = ((top >> 8) & MASK) + ((bottom >> 8) & MASK);
             let average =
                 |pair: u64| ((pair + (pair >> 32) + 0x0002_0002) >> 2) as u32 & 0x00ff_00ff;
-            *pixel = (average(rb) | (average(ga) << 8)).to_le_bytes();
+            *pixel = (average(rb).rotate_left(16) | (average(ga) << 8)).to_le_bytes();
         }
     }
     out
@@ -528,9 +531,11 @@ fn rasterize_tree(
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
         .ok_or(usvg::Error::InvalidSize)?;
 
+    // A fractional scale can leave the requested size just beyond the last pixel.
+    // Fit the entire document into the raster we actually allocated.
     let transform = resvg::tiny_skia::Transform::from_scale(
-        width / svg_size.width(),
-        height / svg_size.height(),
+        pixmap.width() as f32 / svg_size.width(),
+        pixmap.height() as f32 / svg_size.height(),
     );
 
     resvg::render(tree, transform, &mut pixmap.as_mut());
@@ -637,7 +642,10 @@ mod tests {
                 expected.push(((total + 2) / 4) as u8);
             }
         }
-        assert_eq!(downsample_premultiplied(&input, 2042), expected);
+        for pixel in expected.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        assert_eq!(downsample_to_premultiplied_bgra(&input, 2042), expected);
     }
 
     const IBM_PLEX_REGULAR: &[u8] =
@@ -824,6 +832,26 @@ mod tests {
     }
 
     #[test]
+    fn fractional_svg_scale_keeps_the_last_row_and_column() -> Result<()> {
+        let renderer = test_renderer();
+        let svg = renderer.parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="13">
+                <rect x="16" width="1" height="13"/>
+                <rect y="12" width="17" height="1"/>
+            </svg>"#,
+        )?;
+        // At 2x supersampling the edges land at 12.75 and 9.75 pixels.
+        let image = renderer.render_parsed(&svg, 0.375)?;
+        assert_eq!(image.size(0), size(DevicePixels(12), DevicePixels(9)));
+        let pixels = image.as_bytes(0).unwrap();
+        let alpha = |x: usize, y: usize| pixels[(y * 12 + x) * 4 + 3];
+        let right = alpha(11, 0);
+        let bottom = alpha(0, 8);
+        assert!(right > 0 && bottom > 0, "right: {right}, bottom: {bottom}");
+        Ok(())
+    }
+
+    #[test]
     fn svg_image_rejects_nonfinite_scaled_dimensions() -> Result<()> {
         let renderer = test_renderer();
         let svg = renderer
@@ -907,14 +935,15 @@ mod tests {
     fn large_svg_raster_has_the_requested_size() -> Result<()> {
         // Large rasters skip supersampling, so they take a different path than icons.
         let image = test_renderer().render_single_frame(
-            br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="2" fill="#ff0000"/></svg>"##,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="2" fill="#ff0000"/><rect x="1" width="1" height="2" fill="#00ffff" opacity=".5"/></svg>"##,
             1.0,
         )?;
-        let size = Size::new(DevicePixels(257), DevicePixels(300));
+        let size = Size::new(DevicePixels(257), DevicePixels(301));
         let (raster_size, bytes) = image.svg.as_ref().unwrap().rasterize_for_paint(size)?;
 
         assert_eq!(raster_size, size);
         assert_eq!(&bytes[..4], [0, 0, 255, 255], "left half is red");
+        assert_eq!(&bytes[bytes.len() - 4..], &[128, 128, 0, 128]);
         Ok(())
     }
 
