@@ -1,0 +1,121 @@
+name: Compare pending Metal memory and time for mixed offscreen passes
+on:
+  push:
+    branches: [checks/compare-metal-offscreen]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            flags="--features gpui_renderer_metal/runtime_shaders"
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+
+      - name: Build both renderers with the same allocation counters
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer.rs
+          for v in A B; do
+            git restore --worktree -- "$src"
+            if [[ "$v" == A ]]; then git restore --source HEAD~2 --worktree -- "$src"; fi
+            cat startup/measure.rs >> "$src"
+            shasum -a 256 "$src" startup/src/main.rs startup/measure.rs
+            cargo build --manifest-path startup/Cargo.toml --locked --release $FLAGS
+            cp startup/target/release/renderer-startup "$RUNNER_TEMP/$v"
+          done
+          git restore --worktree -- "$src"
+      - name: Compare eight alternating pairs on the same Metal device
+        run: |
+          python3 -u - <<'PY'
+          import math,os,re,statistics as st,subprocess
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          def measure(v,mode,count,n):
+              cmd=['/usr/bin/time','-l',str(root/v),mode,str(count),str(n)]
+              r=subprocess.run(cmd,text=True,capture_output=True,timeout=170)
+              if r.returncode:print(r.stderr[-1200:]);r.check_returncode()
+              peak=int(re.search(r'(\d+)\s+maximum resident set size',r.stderr)[1])
+              data=[list(map(int,l.split()[3:])) for l in r.stdout.splitlines() if l.startswith('passes ')]
+              assert len(data)==n
+              result=[int(st.median(col)) for col in zip(*data)]+[peak]
+              print('sample',v,mode,count,n,*result,flush=True)
+              return result
+          scenes=[('tiny',16),('mixed',16),('alternating',16),('mixed',64),('all',4),('tiny',1)]
+          for n in (1,4):
+              for v in "AB":
+                  for mode,c in scenes:measure(v,mode,c,n)
+          data={k:{'A':[],'B':[]} for k in scenes}
+          for i in range(8):
+              for mode,c in scenes[i%len(scenes):]+scenes[:i%len(scenes)]:
+                  for v in ("AB" if i%2==0 else "BA"):
+                      data[(mode,c)][v].append(measure(v,mode,c,24))
+          for case in scenes:
+              for index,name in enumerate(['buffers','capacity','written','before','pending','after','encode_ns','frame_ns','peak']):
+                  a,b=([r[index] for r in data[case][v]] for v in 'AB')
+                  x,y=map(st.median,[a,b])
+                  print('compare',*case,name,x,y,round((y/x-1)*100,2) if x else 'n/a','wins',sum(aa>bb for aa,bb in zip(a,b)))
+          PY
+      - name: Show that the previous renderer retains a separate buffer for each pass
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer.rs
+          git restore --worktree -- "$src"
+          git show "HEAD~2:$src" > "$RUNNER_TEMP/old.rs"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          file=Path('crates/gpui_renderer_metal/src/metal_renderer.rs')
+          src=file.read_text()
+          tests='#[cfg(test)]\nmod tests {'
+          old=Path(os.environ['RUNNER_TEMP']+'/old.rs').read_text()
+          assert src.count(tests)==old.count(tests)==1
+          file.write_text(old[:old.index(tests)]+src[src.index(tests):])
+          PY
+          if cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib offscreen_ -- --test-threads=1 > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'offscreen_passes_fill_another_buffer_without_growing_the_pool ... FAILED' "$RUNNER_TEMP/red"
+          grep 'offscreen_scenes_share_the_command_buffer_of_the_next_frame ... FAILED' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$src"
+      - name: Run renderer tests and build for iOS simulator
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui_renderer_metal/src/metal_renderer.rs
+          git diff --exit-code
+          cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- --test-threads=1
+          rustup target add aarch64-apple-ios-sim
+          cargo check --locked -p gpui_renderer_metal --target aarch64-apple-ios-sim --features runtime_shaders
