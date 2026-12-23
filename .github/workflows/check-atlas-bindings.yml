@@ -1,0 +1,76 @@
+name: Compare full and partial WGPU frames while replacing dedicated texture IDs
+on:
+  push:
+    branches: [checks/render-visible-bindings]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Compare the pixels of a changing grid after each image replacement
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+          atlas=crates/gpui_renderer_wgpu/src/wgpu_atlas.rs
+          for v in A B; do
+            git restore --worktree -- "$src" "$atlas"
+            if [[ "$v" == A ]]; then git restore --source HEAD~2 --worktree -- "$src" "$atlas"; fi
+            cat measure-spans.rs >> "$src"
+            sha256sum "$src" "$atlas" measure-spans.rs crates/gpui_renderer_wgpu/benches/atlas_churn.rs
+            cargo bench --locked -p gpui_renderer_wgpu --features bench-support --bench atlas_churn --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/compile"
+            bin=$(jq -r 'select(.target.name=="atlas_churn" and .executable!=null)|.executable' "$RUNNER_TEMP/compile")
+            cp "$bin" "$RUNNER_TEMP/$v"
+          done
+          git restore --worktree -- "$src"
+          git restore --source HEAD~ --worktree -- crates/gpui_renderer_wgpu/benches/atlas_churn.rs
+          for v in A B; do
+            OUT="$RUNNER_TEMP/full-$v" timeout -k 5s 170s "$RUNNER_TEMP/$v" --spans 41
+            PARTIAL=1 OUT="$RUNNER_TEMP/partial-$v" timeout -k 5s 170s "$RUNNER_TEMP/$v" --spans 41
+          done
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          previous=None
+          for i in range(41):
+              original=(root/'full-A'/f'{i}.bgra').read_bytes()
+              assert len(original)==2400000
+              assert original!=previous
+              previous=original
+              for kind in ['partial-A','full-B','partial-B']:
+                  assert original==(root/kind/f'{i}.bgra').read_bytes(),(i,kind)
+          print('exact frames',41)
+          PY
