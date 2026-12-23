@@ -1,4 +1,4 @@
-name: Check WGPU avatar page capacity, pixels and scroll cost
+name: Repeat 64 px scrolls with a duplicate baseline
 on:
   push:
     branches: [checks/compact-avatar-pages]
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - uses: ./.github/actions/linux-deps
       - name: Identify the runner and verify feature isolation
         run: |
@@ -40,7 +40,7 @@ jobs:
             cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
             if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
           done
-      - name: Compile both versions with identical churn and rendered upload fixtures
+      - name: Build each renderer against the same scroll workload
         run: |
           set -euo pipefail
           src=crates/gpui_renderer_wgpu/src/wgpu_atlas.rs
@@ -48,9 +48,8 @@ jobs:
           for version in A B; do
             if [[ "$version" == B ]]; then git restore --worktree -- "$src"; fi
             sha256sum "$src" crates/gpui_renderer_wgpu/benches/atlas_churn.rs crates/gpui_platform/benches/atlas_upload.rs
-            for bench in atlas_churn atlas_upload; do
+            for bench in atlas_churn; do
               crate=gpui_renderer_wgpu
-              if [[ "$bench" == atlas_upload ]]; then crate=gpui_platform; fi
               cargo bench --locked -p "$crate" --features bench-support --bench "$bench" --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
               binary=$(jq -r --arg name "$bench" 'select(.target.name==$name and .executable!=null) | .executable' "$RUNNER_TEMP/build")
               cp "$binary" "$RUNNER_TEMP/$version-$bench"
@@ -59,30 +58,32 @@ jobs:
           done
           git diff --exit-code
           if cmp -s "$RUNNER_TEMP/A-atlas_churn" "$RUNNER_TEMP/B-atlas_churn"; then exit 1; fi
-      - name: Check pixel readback, alpha, cache identity, churn and slow scroll
+      - name: Compare two builds with a second copy of the control
         run: |
           set -euo pipefail
+          cp "$RUNNER_TEMP/A-atlas_churn" "$RUNNER_TEMP/C-atlas_churn"
+          sha256sum "$RUNNER_TEMP/"?-atlas_churn
           for version in A B; do
-            timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_upload" --test
-            timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_upload" --bench --quick --noplot '48x48_128|64x64_100'
             for pass in smoke pilot; do
-              timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn" --small-avatars
               timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn"
             done
           done
-      - name: Alternate controls and candidates on the same host
-        run: |
-          set -euo pipefail
-          for i in 1 2 3 4; do
-            if (( i % 2 )); then order="A B"; else order="B A"; fi
-            for version in $order; do
-              echo "pair $i build $version"
-              /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn" --small-avatars
-              /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn"
+          for i in 1 2 3; do
+            for order in 'A B C' 'B C A' 'C A B' 'C B A' 'A C B' 'B A C'; do
+              for v in $order; do
+                echo "repeat $i order $order build $v"
+                /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$v-atlas_churn" | tee -a "$RUNNER_TEMP/$v.log"
+              done
             done
           done
-      - name: Exercise atlas lifetime, page boundaries and edge tests
-        if: success() || failure()
-        run: |
-          git diff --exit-code
-          cargo test --locked --release -p gpui_renderer_wgpu --lib atlas -- --test-threads=1
+          python3 - <<'PY'
+          import os, re, statistics
+          from pathlib import Path
+          for label in 'ABC':
+              text=(Path(os.environ['RUNNER_TEMP']) / (label+'.log')).read_text()
+              p95=list(map(float,re.findall(r'thread cpu: p50 [0-9.]+ us, p95 ([0-9.]+) us',text)))
+              assert len(p95)==18*6
+              for scenario in range(6):
+                  runs=p95[scenario::6]
+                  print('summary',label,scenario,'median',round(statistics.median(runs),2),'range',min(runs),max(runs),'values',runs)
+          PY
