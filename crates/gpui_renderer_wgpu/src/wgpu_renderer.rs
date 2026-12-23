@@ -287,20 +287,15 @@ struct InstanceBindings {
     single_scissor: bool,
 }
 
-impl InstanceBindings {
-    fn quad_instance_range(&self, range: Range<usize>) -> Range<usize> {
-        let local = |index: usize| {
-            index.clamp(self.quad_range.start, self.quad_range.end) - self.quad_range.start
-        };
-        local(range.start)..local(range.end)
-    }
+fn local_instance_range(source: &Range<usize>, range: Range<usize>) -> Range<usize> {
+    let local = |index: usize| index.clamp(source.start, source.end) - source.start;
+    local(range.start)..local(range.end)
 }
 
 struct CompactedInstances<T> {
     items: Vec<T>,
-    /// Prefix lengths for the source array when any items are kept.
     offsets: Vec<usize>,
-    compacted: bool,
+    borrowed: Range<usize>,
 }
 
 impl<T> Default for CompactedInstances<T> {
@@ -308,7 +303,7 @@ impl<T> Default for CompactedInstances<T> {
         Self {
             items: Vec::new(),
             offsets: Vec::new(),
-            compacted: false,
+            borrowed: 0..0,
         }
     }
 }
@@ -322,50 +317,68 @@ impl<T: Copy> CompactedInstances<T> {
     ) {
         self.items.clear();
         self.offsets.clear();
-        self.compacted = true;
+        self.borrowed = 0..0;
         if source.is_empty() || regions.is_empty() {
             return;
         }
-        let source_len = source.len();
         if let [region] = regions {
-            let region = *region;
-            for (index, item) in source.iter().enumerate() {
-                if visible(item, region) {
-                    if self.items.is_empty() {
-                        self.offsets.reserve(source_len + 1);
-                        self.offsets.resize(index + 1, 0);
-                    }
-                    self.items.push(*item);
-                    self.offsets.push(self.items.len());
-                } else if !self.items.is_empty() {
-                    self.offsets.push(self.items.len());
-                }
-            }
+            self.select(source, |item| visible(item, *region));
         } else {
-            for (index, item) in source.iter().enumerate() {
-                if regions.iter().any(|&region| visible(item, region)) {
-                    if self.items.is_empty() {
-                        self.offsets.reserve(source_len + 1);
-                        self.offsets.resize(index + 1, 0);
-                    }
-                    self.items.push(*item);
-                    self.offsets.push(self.items.len());
-                } else if !self.items.is_empty() {
-                    self.offsets.push(self.items.len());
-                }
+            self.select(source, |item| {
+                regions.iter().any(|&region| visible(item, region))
+            });
+        }
+    }
+
+    fn select(&mut self, source: &[T], mut visible: impl FnMut(&T) -> bool) {
+        let mut run = 0..0;
+        for (index, item) in source.iter().enumerate() {
+            if !visible(item) {
+                continue;
             }
+            if index != run.end {
+                if !run.is_empty() {
+                    self.append_run(source, run.clone());
+                }
+                run.start = index;
+            }
+            run.end = index + 1;
+        }
+        if self.offsets.is_empty() {
+            self.borrowed = run;
+        } else {
+            self.append_run(source, run);
+            self.offsets.resize(source.len() + 1, self.items.len());
+        }
+    }
+
+    #[inline]
+    fn append_run(&mut self, source: &[T], run: Range<usize>) {
+        if self.offsets.is_empty() {
+            self.offsets.reserve(source.len() + 1);
+        }
+        let previous = self.items.len();
+        self.offsets.resize(run.start + 1, previous);
+        if let [item] = &source[run.clone()] {
+            self.items.push(*item);
+            self.offsets.push(self.items.len());
+        } else {
+            self.items.extend_from_slice(&source[run]);
+            self.offsets.extend(previous + 1..=self.items.len());
         }
     }
 
     fn items_or<'a>(&'a self, source: &'a [T]) -> &'a [T] {
-        if self.compacted { &self.items } else { source }
+        if self.offsets.is_empty() {
+            &source[self.borrowed.clone()]
+        } else {
+            &self.items
+        }
     }
 
     fn compact_range(&self, range: Range<usize>) -> Range<usize> {
-        if !self.compacted {
-            range
-        } else if self.items.is_empty() {
-            0..0
+        if self.offsets.is_empty() {
+            local_instance_range(&self.borrowed, range)
         } else {
             self.offsets[range.start]..self.offsets[range.end]
         }
@@ -2508,7 +2521,7 @@ impl WgpuRendererCore {
                 match batch {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
-                        let range = instance_bindings.quad_instance_range(range);
+                        let range = local_instance_range(&instance_bindings.quad_range, range);
                         if range.is_empty() {
                             continue;
                         }
@@ -2819,7 +2832,7 @@ impl WgpuRendererCore {
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         let quads = &quads[instance_bindings.quad_range.clone()];
-        let range = instance_bindings.quad_instance_range(range);
+        let range = local_instance_range(&instance_bindings.quad_range, range);
         self.draw_opaque_quad_pipeline(
             quads,
             range.clone(),
@@ -4659,6 +4672,47 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn contiguous_instances_borrow_the_visible_slice_without_scratch() {
+        let source = [0, 1, 2, 3, 4, 5];
+        let mut scratch = CompactedInstances::default();
+        let region = DamageRect::from_scissor((0, 0, 10, 10));
+        scratch.prepare(&source, &[region], |&i, _| (2..5).contains(&i));
+        assert_eq!(scratch.items_or(&source), &source[2..5]);
+        assert_eq!(scratch.items.capacity(), 0);
+        assert_eq!(scratch.offsets.capacity(), 0);
+        assert!(std::ptr::eq(scratch.items_or(&source), &source[2..5]));
+    }
+
+    #[test]
+    fn compacted_batches_match_filtering_their_source_range() {
+        let mut scratch = CompactedInstances::default();
+        let region = DamageRect::from_scissor((0, 0, 10, 10));
+        let source = [0, 1, 2, 3, 4, 5, 6, 7];
+        for len in 0..=source.len() {
+            let source = &source[..len];
+            for mask in 0..(1_u32 << len) {
+                let visible = |&i: &u32| mask & (1_u32 << i) != 0;
+                scratch.prepare(source, &[region], |item, _| visible(item));
+                let items = scratch.items_or(source);
+                for start in 0..=len {
+                    for end in start..=len {
+                        let batch = start..end;
+                        let expected: Vec<_> = source[batch.clone()]
+                            .iter()
+                            .copied()
+                            .filter(visible)
+                            .collect();
+                        assert_eq!(&items[scratch.compact_range(batch)], expected);
+                    }
+                }
+            }
+        }
+        scratch.prepare(&source, &[], |_, _| unreachable!());
+        assert!(scratch.items_or(&source).is_empty());
+        assert_eq!(scratch.compact_range(2..7), 0..0);
     }
 
     #[test]
@@ -6816,16 +6870,16 @@ mod tests {
             let scratch = &renderer.core.instance_scratch;
             assert!(scratch.active);
             assert!(left_bindings.single_scissor);
-            assert_eq!(scratch.shadows.items.len(), 1);
-            assert_eq!(scratch.underlines.items.len(), 1);
-            assert_eq!(scratch.monochrome_sprites.items.len(), 2);
-            assert_eq!(scratch.subpixel_sprites.items.len(), 1);
-            assert_eq!(scratch.polychrome_sprites.items.len(), 2);
+            let slices = scratch.slices(&scene_a);
+            assert_eq!(slices.shadows.len(), 1);
+            assert_eq!(slices.underlines.len(), 1);
+            assert_eq!(slices.monochrome_sprites.len(), 2);
+            assert_eq!(slices.subpixel_sprites.len(), 1);
+            assert_eq!(slices.polychrome_sprites.len(), 2);
             assert_eq!(
-                renderer.core.frame_instance_data_bytes_for_slices(
-                    &PathScratch::default(),
-                    &scratch.slices(&scene_a),
-                ),
+                renderer
+                    .core
+                    .frame_instance_data_bytes_for_slices(&PathScratch::default(), &slices,),
                 Some(left_offset)
             );
 
@@ -6839,11 +6893,12 @@ mod tests {
             let scratch = &renderer.core.instance_scratch;
             assert!(scratch.active);
             assert!(!multi_bindings.single_scissor);
-            assert_eq!(scratch.shadows.items.len(), 2);
-            assert_eq!(scratch.underlines.items.len(), 2);
-            assert_eq!(scratch.monochrome_sprites.items.len(), 3);
-            assert_eq!(scratch.subpixel_sprites.items.len(), 2);
-            assert_eq!(scratch.polychrome_sprites.items.len(), 3);
+            let slices = scratch.slices(&scene_a);
+            assert_eq!(slices.shadows.len(), 2);
+            assert_eq!(slices.underlines.len(), 2);
+            assert_eq!(slices.monochrome_sprites.len(), 3);
+            assert_eq!(slices.subpixel_sprites.len(), 2);
+            assert_eq!(slices.polychrome_sprites.len(), 3);
 
             let mut empty_offset = 0;
             let _empty_bindings =
@@ -6852,11 +6907,12 @@ mod tests {
                     .write_instances_for_scissors(&scene_a, &mut empty_offset, &[])?;
             let scratch = &renderer.core.instance_scratch;
             assert!(scratch.active);
-            assert!(scratch.shadows.items.is_empty());
-            assert!(scratch.underlines.items.is_empty());
-            assert!(scratch.monochrome_sprites.items.is_empty());
-            assert!(scratch.subpixel_sprites.items.is_empty());
-            assert!(scratch.polychrome_sprites.items.is_empty());
+            let slices = scratch.slices(&scene_a);
+            assert!(slices.shadows.is_empty());
+            assert!(slices.underlines.is_empty());
+            assert!(slices.monochrome_sprites.is_empty());
+            assert!(slices.subpixel_sprites.is_empty());
+            assert!(slices.polychrome_sprites.is_empty());
             assert_eq!(
                 Some(empty_offset),
                 renderer.core.advance_primitive_offset(0, &scene_a.quads)
