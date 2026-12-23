@@ -1,0 +1,66 @@
+name: Check the resident image grid and its readback
+on:
+  push:
+    branches: [checks/resident-grid]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, macos-26-intel]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+      - name: Identify the runner and verify the feature graph
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srm
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sw_vers
+            echo "GPU=$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "no" : "yes")')" >> "$GITHUB_ENV"
+            echo "FEATURES=bench-support,runtime_shaders" >> "$GITHUB_ENV"
+          else
+            echo "FEATURES=bench-support" >> "$GITHUB_ENV"
+          fi
+          git rev-parse HEAD
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          cargo tree --locked -p gpui_platform --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/deps"
+          if grep 'feature "test-support"' "$RUNNER_TEMP/deps"; then exit 1; fi
+      - name: Build the release atlas benchmark
+        run: |
+          cargo bench --locked -p gpui_platform --features "$FEATURES" --bench atlas_upload --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
+          binary=$(jq -r 'select(.target.name=="atlas_upload" and .executable!=null) | .executable' "$RUNNER_TEMP/build")
+          echo "ATLAS_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Smoke all upload cases with software Vulkan
+        if: runner.os == 'Linux'
+        run: timeout -k 5s 240s "$ATLAS_BINARY" --test
+      - name: Smoke the Mac grid where Metal is available
+        if: runner.os == 'macOS' && env.GPU == 'yes'
+        run: python3 -c 'import os,subprocess; subprocess.run([os.environ["ATLAS_BINARY"], "--test", "atlas_resident_grid"],timeout=210,check=True)'
+      - name: Exercise image grids with software Vulkan
+        if: runner.os == 'Linux'
+        run: |
+          /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$ATLAS_BINARY" --bench --quick --noplot 'atlas_resident_grid'
+      - name: Run the shared renderer suite
+        if: runner.os == 'Linux'
+        run: cargo test --release --locked -p gpui_platform --features test-support --test renderer -- --test-threads=1
