@@ -838,6 +838,53 @@ mod tests {
     }
 
     #[test]
+    fn animated_thumbnails_leave_the_middle_of_the_grid_untouched() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        let opaque = gpui::WindowBackgroundAppearance::Opaque;
+        renderer.try_resize(device_size(640, 480))?;
+        let sparse = renderer.supports_sparse_damage();
+        println!("rectangular depth clears available {sparse}");
+        let grid = |phase: usize, marked: bool| {
+            let mut quads = vec![solid_quad(0., 0., 640., 480., gpui::green()).into()];
+            for y in 0..15 {
+                for x in 0..20 {
+                    let moving = y == 0 || y == 14;
+                    let k = if moving { phase } else { 0 };
+                    let color = if (x + y + k) % 2 == 0 {
+                        gpui::red()
+                    } else {
+                        gpui::blue()
+                    };
+                    let left = 12.25 + x as f32 * 31.;
+                    let top = 10.75 + y as f32 * 31.;
+                    quads.push(solid_quad(left, top, 25.25, 25.5, color.opacity(0.65)).into());
+                }
+            }
+            if marked {
+                quads.push(solid_quad(235., 170., 155., 85., gpui::red()).into());
+            }
+            scene(&quads)
+        };
+        renderer.render_changes(&grid(0, false), CLEAR_COLOR, 1)?;
+        for phase in 1..=64 {
+            let mark = phase % 4 == 0;
+            if mark {
+                renderer.render_region(&grid(phase - 1, true), CLEAR_COLOR, None)?;
+            }
+            let frame = grid(phase, false);
+            renderer.render_changes(&frame, CLEAR_COLOR, 1)?;
+            let partial = renderer.read_render_target(opaque)?;
+            renderer.render_region(&grid(phase, mark && sparse), CLEAR_COLOR, None)?;
+            let expected = renderer.read_render_target(opaque)?;
+            assert!(partial == expected, "incorrect redraw frame {phase}");
+            if mark {
+                renderer.render_region(&frame, CLEAR_COLOR, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn distant_changes_leave_the_gap_untouched() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
         renderer.try_resize(device_size(640, 480))?;
