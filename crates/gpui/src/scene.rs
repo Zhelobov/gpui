@@ -643,7 +643,42 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        self.try_insert_primitive(Cow::Owned(primitive.into()), None);
+        let primitive = primitive.into();
+        if let Some(&layer) = self.layer_stack.last()
+            && !self.composite.recording
+            && matches!(
+                primitive,
+                Primitive::MonochromeSprite(_)
+                    | Primitive::SubpixelSprite(_)
+                    | Primitive::PolychromeSprite(_)
+            )
+        {
+            let clipped_bounds = primitive.clipped_bounds();
+            if clipped_bounds.is_empty() {
+                self.record_culled_primitive();
+            } else {
+                self.stage_primitive(layer, primitive, clipped_bounds);
+            }
+            return;
+        }
+        self.try_insert_primitive(Cow::Owned(primitive), None);
+    }
+
+    #[inline]
+    fn stage_primitive(
+        &mut self,
+        index: usize,
+        primitive: Primitive,
+        clipped_bounds: Bounds<ScaledPixels>,
+    ) {
+        let kind = primitive.kind();
+        let layer = &mut self.layers[index];
+        layer.bounds = layer.bounds.join(&clipped_bounds);
+        layer.max_kind = layer.max_kind.max(kind);
+        layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
+        layer.has_barrier |= primitive.is_barrier();
+        self.layer_primitives.push(primitive);
+        layer.primitives.end = self.layer_primitives.len();
     }
 
     pub(crate) fn record_culled_primitive(&mut self) {
@@ -679,16 +714,10 @@ impl Scene {
         {
             return false;
         }
-        let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last() {
-            let layer = &mut self.layers[layer];
-            layer.bounds = layer.bounds.join(&clipped_bounds);
-            layer.max_kind = layer.max_kind.max(kind);
-            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_barrier |= primitive.is_barrier();
-            self.layer_primitives.push(primitive.into_owned());
-            layer.primitives.end = self.layer_primitives.len();
+            self.stage_primitive(layer, primitive.into_owned(), clipped_bounds);
         } else {
+            let kind = primitive.kind();
             let order = self
                 .primitive_bounds
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
@@ -733,16 +762,10 @@ impl Scene {
         };
         self.record_composite_content(output_bounds);
 
-        let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last() {
-            let layer = &mut self.layers[layer];
-            layer.bounds = layer.bounds.join(&clipped_bounds);
-            layer.max_kind = layer.max_kind.max(kind);
-            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_barrier |= primitive.is_barrier();
-            self.layer_primitives.push(primitive);
-            layer.primitives.end = self.layer_primitives.len();
+            self.stage_primitive(layer, primitive, clipped_bounds);
         } else {
+            let kind = primitive.kind();
             let order = self
                 .primitive_bounds
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
@@ -3157,6 +3180,42 @@ mod tests {
             .map(|native_view| native_view.bounds)
             .collect::<Vec<_>>();
         assert_eq!(shown, [square(0.)]);
+    }
+
+    #[test]
+    fn text_layer_bounds_only_include_its_visible_glyphs_after_transform() {
+        let mut scene = Scene::default();
+        for _ in 0..2 {
+            scene.clear();
+            scene.push_layer();
+            scene.push_layer();
+            scene.insert_primitive(quad(160.));
+            scene.pop_layer();
+            scene.insert_primitive(make_mono_at(-20., 0., 0));
+            let mut first = make_mono_at(10., 0., 0);
+            first.content_mask.bounds = square(12.);
+            scene.insert_primitive(first);
+            let mut last = make_mono_at(20., 0., 0);
+            last.transformation.translation = [6., 0.];
+            scene.insert_primitive(last);
+            let layer = &scene.layers[0];
+            assert_eq!(
+                layer.bounds.origin,
+                point(ScaledPixels(12.), ScaledPixels(0.))
+            );
+            assert_eq!(layer.bounds.size, size(ScaledPixels(22.), ScaledPixels(8.)));
+            scene.pop_layer();
+            scene.insert_primitive(quad(32.));
+            scene.finish();
+            assert_eq!(scene.monochrome_sprites.len(), 2);
+            assert_eq!(scene.culled_primitives(), 1);
+            let after = scene
+                .quads
+                .iter()
+                .find(|q| q.bounds == square(32.))
+                .unwrap();
+            assert!(after.order > scene.monochrome_sprites[1].order);
+        }
     }
 
     #[test]
