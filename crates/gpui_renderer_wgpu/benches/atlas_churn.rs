@@ -32,6 +32,14 @@ fn main() {
     });
     println!("adapter: {adapter_name}");
 
+    if std::env::args().nth(1).as_deref() == Some("--gallery") {
+        return after_gallery(
+            &device,
+            &queue,
+            std::env::args().nth(2).unwrap().parse().unwrap(),
+        );
+    }
+
     if let Some(format) = std::env::args().find_map(|arg| match arg.as_str() {
         "--large-image" => Some(wgpu::TextureFormat::Rgba8Unorm),
         "--large-bgra" => Some(wgpu::TextureFormat::Bgra8Unorm),
@@ -228,4 +236,110 @@ fn thread_cpu_ns() -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 fn thread_cpu_ns() -> Option<u64> {
     None
+}
+
+fn after_gallery(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, frames: usize) {
+    let size = gpui::size(DevicePixels(64), DevicePixels(64));
+    let pixels = vec![0x4bu8; 64 * 64 * 4];
+    let large_size = gpui::size(DevicePixels(640), DevicePixels(90));
+    let large = vec![0x73u8; 640 * 90 * 4];
+    let image = |id: usize| {
+        AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(id),
+            frame_index: 0,
+        })
+    };
+    let wait = || device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    for count in [0usize, 32, 128, 256, 512] {
+        let atlas = WgpuAtlas::new(
+            device.clone(),
+            queue.clone(),
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
+        let pin = atlas
+            .get_or_insert_with(image(0), &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))
+            .unwrap()
+            .unwrap();
+        for n in 0..count {
+            let item = atlas
+                .get_or_insert_with(image(n + 1), &mut || {
+                    Ok(Some((large_size, Cow::Borrowed(&large))))
+                })
+                .unwrap()
+                .unwrap();
+            assert_ne!(item.texture_id, pin.texture_id);
+        }
+        atlas.before_frame();
+        queue.submit([]);
+        wait();
+        let initial = atlas.memory_stats().total_bytes();
+        for mode in ["open", "closed"] {
+            if mode == "closed" {
+                for n in 0..count {
+                    atlas.remove(&image(n + 1))
+                }
+                atlas.before_frame();
+                queue.submit([]);
+                wait();
+            }
+            for step in [100usize, 8] {
+                let mut times = Vec::new();
+                let mut walls = Vec::new();
+                let mut first = 1000usize;
+                let mut end = first;
+                for frame in 0..frames + 8 {
+                    let next = if first == end { end + 100 } else { end + step };
+                    let start = thread_cpu_ns().unwrap();
+                    let before = Instant::now();
+                    for i in first..next - 100 {
+                        atlas.remove(&image(i));
+                    }
+                    for i in end..next {
+                        let tile = atlas
+                            .get_or_insert_with(image(i), &mut || {
+                                Ok(Some((size, Cow::Borrowed(&pixels))))
+                            })
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(tile.texture_id, pin.texture_id);
+                    }
+                    atlas.before_frame();
+                    queue.submit([]);
+                    let wall = before.elapsed().as_nanos() as u64;
+                    let cpu = thread_cpu_ns().unwrap() - start;
+                    wait();
+                    first = next - 100;
+                    end = next;
+                    if frame >= 8 {
+                        times.push(cpu);
+                        walls.push(wall);
+                    }
+                }
+                let stats = atlas.memory_stats();
+                times.sort_unstable();
+                walls.sort_unstable();
+                let mid = frames / 2;
+                let tail = (frames * 95).div_ceil(100) - 1;
+                println!(
+                    "Gallery {count} {mode} {step} {frames} {initial} {} {} {} {} {}",
+                    stats.total_bytes(),
+                    times[mid],
+                    times[tail],
+                    walls[mid],
+                    walls[tail]
+                );
+                for i in first..end {
+                    atlas.remove(&image(i))
+                }
+                atlas.before_frame();
+                queue.submit([]);
+                wait();
+            }
+        }
+        atlas.remove(&image(0));
+        atlas.before_frame();
+        queue.submit([]);
+        wait();
+        assert_eq!(atlas.memory_stats().total_bytes(), 0);
+    }
 }
