@@ -921,6 +921,77 @@ mod tests {
     }
 
     #[test]
+    fn recycled_images_leave_the_opposite_corner_intact() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        let opaque = gpui::WindowBackgroundAppearance::Opaque;
+        renderer.try_resize(device_size(640, 480))?;
+        let add = |renderer: &D3D11Renderer, i: usize, n: usize| -> Result<AtlasTile> {
+            let bytes =
+                [(n * 17 + i) as u8, (16 + i * 7) as u8, (n * 33) as u8, 255].repeat(513 * 6);
+            renderer
+                .sprite_atlas()
+                .get_or_insert_with(image_key(i), &mut || {
+                    Ok(Some((device_size(513, 6), bytes.as_slice().into())))
+                })?
+                .context("no image")
+        };
+        let mut tiles: Vec<_> = (0..64)
+            .map(|i| add(&renderer, i, 0))
+            .collect::<Result<_>>()?;
+        let marker = gpui::Primitive::from(solid_quad(560., 400., 48., 48., gpui::red()));
+        for n in 0..25 {
+            if n > 0 {
+                for i in (0..64).rev() {
+                    renderer.sprite_atlas().remove(&image_key(i));
+                }
+                for (i, tile) in tiles.iter_mut().enumerate() {
+                    let new = add(&renderer, i, n)?;
+                    assert_eq!(new.texture_id, tile.texture_id);
+                    *tile = new;
+                }
+            }
+            let mut cells = vec![gpui::Primitive::from(solid_quad(
+                0.,
+                0.,
+                640.,
+                480.,
+                gpui::green(),
+            ))];
+            for (i, &tile) in tiles.iter().enumerate() {
+                let bounds = scaled_bounds(
+                    12. + (i % 8) as f32 * 64.,
+                    12. + (i / 8) as f32 * 40.,
+                    52.,
+                    30.,
+                );
+                cells.push(gpui::Primitive::from(gpui::PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 0.85,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::default(),
+                }));
+            }
+            renderer.render_changes(&scene(&cells), CLEAR_COLOR, 1)?;
+            let partial = renderer.read_render_target(opaque)?;
+            cells.push(marker.clone());
+            renderer.render_region(&scene(&cells), CLEAR_COLOR, None)?;
+            let full = renderer.read_render_target(opaque)?;
+            if n > 0 {
+                assert!(
+                    full == partial,
+                    "redraw lost a recycled image or the untouched corner on frame {n}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sprites_are_redrawn_when_their_atlas_tile_is_replaced() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
         renderer.try_resize(device_size(64, 64))?;
