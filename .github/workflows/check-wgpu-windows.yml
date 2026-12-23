@@ -1,0 +1,57 @@
+name: Measure WGPU first paint with multiple windows sharing a device
+on:
+  push:
+    branches: [checks/window-first-paint]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          vulkaninfo --summary | grep -E 'deviceName|driverInfo' || true
+      - name: Check pixels and measure first and repeated paints
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path startup/Cargo.toml --release --locked
+          bin=startup/target/release/first-paint
+          for n in 2 4 12 12 12; do
+            for mode in popup open simple solo; do
+              /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 170s "$bin" "$mode" "$n" > "$RUNNER_TEMP/samples"
+              echo "$mode $n"
+              head -1 "$RUNNER_TEMP/samples"
+              awk 'NR>1 {s+=$3;f+=$4;r+=$5}END{print "means setup us",s/(NR-1)/1000,"first us",f/(NR-1)/1000,"second us",r/(NR-1)/1000}' "$RUNNER_TEMP/samples"
+            done
+          done
