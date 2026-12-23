@@ -177,7 +177,7 @@ struct WindowsWindowState {
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
     hovered: Cell<bool>,
-    mouse_tracking: Cell<bool>,
+    mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
 
@@ -281,7 +281,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
-            mouse_tracking: Cell::new(false),
+            mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
@@ -728,6 +728,11 @@ impl WindowsWindowInner {
                 .registry
                 .get(self.hwnd)
                 .is_some_and(|window| std::ptr::eq(window.as_ref(), self))
+    }
+
+    fn is_active(&self) -> bool {
+        // SAFETY: GetActiveWindow only queries the calling UI thread.
+        self.hwnd == unsafe { GetActiveWindow() }
     }
 
     fn is_popup(&self) -> bool {
@@ -1343,7 +1348,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.inner.hwnd == unsafe { GetActiveWindow() }
+        self.inner.is_active()
     }
 
     fn visibility(&self) -> WindowVisibility {

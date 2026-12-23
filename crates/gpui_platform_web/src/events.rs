@@ -253,7 +253,7 @@ impl WebWindowInner {
                 modifiers,
                 this.is_mac,
             );
-            let time = js_sys::Date::now();
+            let time = event.time_stamp();
 
             this.pressed_button.set(Some(button));
             this.held_buttons.set(event.buttons());
@@ -618,7 +618,7 @@ impl WebWindowInner {
             let click_count =
                 self.click_state
                     .borrow_mut()
-                    .register_click(button, position, js_sys::Date::now());
+                    .register_click(button, position, event.time_stamp());
             self.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
                 button,
                 position,

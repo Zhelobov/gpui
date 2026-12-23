@@ -1,5 +1,7 @@
 use std::{
     cell::RefCell,
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -29,8 +31,8 @@ use windows::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
                 FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
-                IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
-                SIGDN_FILESYSPATH,
+                IFileOpenDialog, IFileSaveDialog, IShellItem, PathCchStripPrefix,
+                SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::*,
         },
@@ -318,7 +320,7 @@ fn file_save_dialog(
 ) -> Result<Option<PathBuf>> {
     // SAFETY: show_dialog initialized the dialog thread's COM apartment.
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
-    if !directory.to_string_lossy().is_empty() {
+    if !directory.as_os_str().is_empty() {
         set_dialog_folder(&dialog, &directory).log_err();
     }
 
@@ -354,17 +356,13 @@ fn set_dialog_folder(dialog: &IFileSaveDialog, directory: &Path) -> Result<()> {
     let full_path = directory
         .canonicalize()
         .context("failed to canonicalize directory")?;
-    // The shell rejects `\\?\` paths, and `dunce` leaves verbatim shares alone.
-    let share = full_path
-        .to_str()
-        .and_then(|path| path.strip_prefix(r"\\?\UNC\"));
-    let full_path = match share {
-        Some(share) => PathBuf::from(format!(r"\\{share}")),
-        None => dunce::simplified(&full_path).to_path_buf(),
+    // Strip the verbatim prefix in UTF-16 so drive and UNC paths can contain lone surrogates.
+    let mut path: Vec<u16> = full_path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: The writable, null-terminated path lives through both synchronous calls.
+    let path_item: IShellItem = unsafe {
+        PathCchStripPrefix(&mut path).ok()?;
+        SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None)?
     };
-    // SAFETY: The path is null-terminated and lives through the synchronous parsing call.
-    let path_item: IShellItem =
-        unsafe { SHCreateItemFromParsingName(&HSTRING::from(full_path.as_os_str()), None)? };
     // SAFETY: Both COM objects belong to this dialog thread.
     unsafe { dialog.SetFolder(&path_item) }.context("failed to set dialog folder")
 }
@@ -374,11 +372,10 @@ fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
     let path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
     anyhow::ensure!(!path.is_null(), "Shell item has no file system path");
     // SAFETY: GetDisplayName returns a null-terminated string allocated by the COM task allocator.
-    // Copy it before releasing it, including when UTF-16 conversion fails.
     unsafe {
-        let result = path.to_string();
+        let result = OsString::from_wide(path.as_wide());
         CoTaskMemFree(Some(path.0.cast()));
-        Ok(PathBuf::from(result?))
+        Ok(PathBuf::from(result))
     }
 }
 
@@ -487,6 +484,50 @@ unsafe extern "system" fn close_dialog(hwnd: HWND, _: LPARAM) -> BOOL {
 mod tests {
     use super::*;
     use futures::FutureExt as _;
+
+    fn temp_path_with_surrogate(unit: u16) -> PathBuf {
+        let mut name = OsString::from(format!("gpui-dialog-{}-", std::process::id()));
+        name.push(OsString::from_wide(&[unit]));
+        std::env::temp_dir().join(name)
+    }
+
+    #[test]
+    fn shell_item_preserves_unpaired_surrogates() -> Result<()> {
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        let file = temp_path_with_surrogate(0xd800).with_extension("txt");
+        std::fs::File::create_new(&file)?;
+        let _cleanup = gpui_util::defer(|| {
+            std::fs::remove_file(&file).log_err();
+        });
+
+        // SAFETY: COM is initialized and the shell copies the path during the call.
+        let item: IShellItem =
+            unsafe { SHCreateItemFromParsingName(&HSTRING::from(file.as_os_str()), None)? };
+        assert_eq!(
+            shell_item_path(&item)?.canonicalize()?,
+            file.canonicalize()?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn save_dialog_opens_in_a_folder_with_unpaired_surrogates() -> Result<()> {
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        let folder = temp_path_with_surrogate(0xdc00);
+        std::fs::create_dir(&folder)?;
+        let _cleanup = gpui_util::defer(|| {
+            std::fs::remove_dir(&folder).log_err();
+        });
+        // SAFETY: COM is initialized on this thread, and the dialog is never shown.
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
+
+        set_dialog_folder(&dialog, &folder)?;
+        // SAFETY: The dialog belongs to this thread.
+        let shown = shell_item_path(&unsafe { dialog.GetFolder()? })?;
+        assert_eq!(shown.canonicalize()?, folder.canonicalize()?);
+        Ok(())
+    }
 
     #[test]
     fn task_dialog_cancellation_requires_cancel_button_or_internal_request() {

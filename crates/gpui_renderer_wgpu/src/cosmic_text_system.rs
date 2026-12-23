@@ -1,7 +1,8 @@
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Fallback as _, Family, Font as CosmicTextFont,
-    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
+    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, ShapeWord, Stretch,
+    Style, Weight,
     fallback::{FontFallbackIter, PlatformFallback},
     skrifa::{
         MetadataProvider as _, Tag as SkrifaTag,
@@ -166,6 +167,40 @@ impl ExcludedFace {
     }
 }
 
+enum SystemFontFamily {
+    Named(String),
+    #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+    Fontconfig(std::sync::OnceLock<String>),
+}
+
+impl From<&str> for SystemFontFamily {
+    fn from(name: &str) -> Self {
+        Self::Named(name.to_owned())
+    }
+}
+
+impl SystemFontFamily {
+    fn name(&self, _system_db: &cosmic_text::fontdb::Database) -> &str {
+        match self {
+            Self::Named(name) => name,
+            #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+            Self::Fontconfig(name) => name.get_or_init(|| {
+                font_kit::source::SystemSource::new()
+                    .select_family_by_name("sans-serif")
+                    .ok()
+                    .and_then(|handles| handles.fonts().first()?.load().ok())
+                    .map(|face| face.family_name())
+                    .filter(|name| {
+                        _system_db
+                            .faces()
+                            .any(|face| face.families.iter().any(|(family, _)| family == name))
+                    })
+                    .unwrap_or_else(|| "IBM Plex Sans".into())
+            }),
+        }
+    }
+}
+
 struct CosmicTextSystemState {
     system_rendering_mode: SystemTextRenderingMode,
     font_system: FontSystem,
@@ -209,7 +244,7 @@ struct CosmicTextSystemState {
     /// Database faces whose family name marks them as emoji fonts, loaded one at a
     /// time only when primary and explicit fallback fonts lack a color glyph.
     emoji_faces: Option<Vec<EmojiFaceCandidate>>,
-    system_font_fallback: String,
+    system_font_fallback: SystemFontFamily,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
@@ -374,7 +409,7 @@ impl CosmicTextSystem {
     fn from_locale_and_system_db(
         locale: String,
         system_db: cosmic_text::fontdb::Database,
-        system_font_fallback: &str,
+        system_font_fallback: impl Into<SystemFontFamily>,
     ) -> Self {
         let mut active_db = cosmic_text::fontdb::Database::new();
         active_db.set_serif_family(system_db.family_name(&Family::Serif));
@@ -404,13 +439,21 @@ impl CosmicTextSystem {
             family_candidates_cache: FxHashMap::default(),
             fonts_generation: 0,
             emoji_faces: None,
-            system_font_fallback: system_font_fallback.to_string(),
+            system_font_fallback: system_font_fallback.into(),
             missing_glyph_sink: None,
         }))
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
         let (locale, system_db) = FontSystem::new().into_locale_and_db();
+        #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+        if system_font_fallback == "sans-serif" {
+            return Self::from_locale_and_system_db(
+                locale,
+                system_db,
+                SystemFontFamily::Fontconfig(Default::default()),
+            );
+        }
         Self::from_locale_and_system_db(locale, system_db, system_font_fallback)
     }
 
@@ -481,14 +524,11 @@ impl PlatformTextSystem for CosmicTextSystem {
                 .filter(|face| face.monospaced)
                 .find_map(|face| face.families.first())
                 .map(|(name, _)| name.clone().into()),
-            Family::SansSerif if available(state.system_font_fallback.as_str()) => {
-                Some(state.system_font_fallback.clone().into())
+            Family::SansSerif => {
+                let name = state.system_font_fallback.name(&state.system_db);
+                available(name).then(|| name.to_owned().into())
             }
-            Family::Name(_)
-            | Family::Serif
-            | Family::SansSerif
-            | Family::Cursive
-            | Family::Fantasy => None,
+            Family::Name(_) | Family::Serif | Family::Cursive | Family::Fantasy => None,
         }
     }
 
@@ -946,8 +986,11 @@ impl CosmicTextSystemState {
         if let Some(cached) = self.family_candidates_cache.get(name) {
             return cached.clone();
         }
-        let resolved_name =
-            gpui::font_name_with_fallbacks(name, &self.system_font_fallback).to_owned();
+        let resolved_name = match name {
+            ".SystemUIFont" => self.system_font_fallback.name(&self.system_db),
+            name => name,
+        }
+        .to_owned();
         let faces_named = |is_name: &dyn Fn(&str) -> bool| {
             let mut matched = SmallVec::<[(cosmic_text::fontdb::ID, bool); 4]>::new();
             matched.extend(
@@ -1665,6 +1708,8 @@ impl CosmicTextSystemState {
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
         }
         let line_is_rtl = line.rtl;
+        let has_split_word = has_several_scripts(text)
+            && split_words_at_scripts(&mut line, &mut self.font_system, text, &attrs_list);
         if let Some(shared_words) = shared_words {
             self.font_system.shape_run_cache = if promoted_any {
                 Default::default()
@@ -1674,7 +1719,7 @@ impl CosmicTextSystemState {
         } else {
             self.trim_shaped_words(text.len());
         }
-        if has_partial_span {
+        if has_partial_span || has_split_word {
             order_runs_in_rtl_words(&mut line);
         }
         let mut layout_lines = Vec::with_capacity(1);
@@ -3164,6 +3209,91 @@ fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::I
     .unwrap_or_default()
 }
 
+/// The scripts of the letters in `text`. Digits, punctuation and marks take those of their
+/// neighbors.
+fn letter_scripts(text: &str) -> impl Iterator<Item = Script> {
+    text.chars()
+        .map(|ch| ch.script())
+        .filter(|script| !matches!(script, Script::Common | Script::Inherited | Script::Unknown))
+}
+
+/// Whether `text` may have letters of a script with shaping rules of its own. Latin, Cyrillic,
+/// Greek, Chinese and Japanese letters look the same whichever script they are shaped as.
+fn has_complex_script(text: &str) -> bool {
+    !text.is_ascii()
+        && text.chars().any(|ch| {
+            matches!(
+                ch,
+                '\u{590}'..='\u{1cff}'
+                    | '\u{a800}'..='\u{abff}'
+                    | '\u{fb1d}'..='\u{fdff}'
+                    | '\u{fe70}'..='\u{fefc}'
+                    | '\u{10800}'..='\u{11fff}'
+                    | '\u{1e800}'..='\u{1efff}'
+            )
+        })
+}
+
+fn has_several_scripts(text: &str) -> bool {
+    has_complex_script(text) && !letter_scripts(text).all_equal()
+}
+
+/// cosmic-text 0.19 shapes a word with the rules of its first script. Letters of another script
+/// that follow without a space then lose their ligatures, and vowel signs their place. Shape the
+/// part in each script on its own. Returns whether it changed a word.
+fn split_words_at_scripts(
+    line: &mut ShapeLine,
+    font_system: &mut FontSystem,
+    text: &str,
+    attrs_list: &AttrsList,
+) -> bool {
+    let mut has_split = false;
+    for span in &mut line.spans {
+        for word in &mut span.words {
+            let start = word.glyphs.iter().map(|glyph| glyph.start).min();
+            let end = word.glyphs.iter().map(|glyph| glyph.end).max();
+            let Some((start, end)) = start.zip(end) else {
+                continue;
+            };
+            if !has_several_scripts(&text[start..end]) {
+                continue;
+            }
+            let mut script = None;
+            let mut starts = SmallVec::<[usize; 4]>::new();
+            for (offset, grapheme) in text[start..end].grapheme_indices(true) {
+                let Some(own) = letter_scripts(grapheme).next() else {
+                    continue;
+                };
+                if script.replace(own).is_some_and(|previous| previous != own) {
+                    starts.push(start + offset);
+                }
+            }
+            has_split = true;
+            word.glyphs.clear();
+            starts.push(end);
+            let mut part_start = start;
+            for part_end in starts {
+                let mut part = ShapeWord::new(
+                    font_system,
+                    text,
+                    attrs_list,
+                    part_start..part_end,
+                    span.level,
+                    word.blank,
+                    cosmic_text::Shaping::Advanced,
+                );
+                // ShapeSpan does this with each word.
+                if line.rtl {
+                    part.glyphs.reverse();
+                }
+                word.glyphs.append(&mut part.glyphs);
+                part_start = part_end;
+            }
+        }
+    }
+    has_split
+}
+
 /// cosmic-text 0.19 appends runs in source order even though each RTL run
 /// is shaped in visual order. Repair this before layout assigns positions.
 /// Remove this workaround once we use a version of cosmic-text that fixes
@@ -3289,6 +3419,53 @@ mod tests {
     const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
     const NOTO_HEBREW: &[u8] =
         include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
+
+    #[test]
+    fn letters_after_another_script_keep_their_shapes() -> Result<()> {
+        const NOTO_ARABIC: &[u8] =
+            include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
+        const NOTO_DEVANAGARI: &[u8] =
+            include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![
+            Cow::Borrowed(IBM_PLEX),
+            Cow::Borrowed(NOTO_ARABIC),
+            Cow::Borrowed(NOTO_DEVANAGARI),
+            Cow::Borrowed(NOTO_HEBREW),
+        ])?;
+        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let size = gpui::px(16.);
+        let glyphs = |text: &str, from: usize| {
+            let len = text.len();
+            let layout = text_system.layout_line(text, size, &[FontRun { len, font_id }]);
+            let glyphs = layout.runs.iter().flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .filter(|glyph| glyph.index >= from)
+                    .map(|glyph| (run.font_id, glyph.id, glyph.index - from))
+            });
+            (glyphs.collect::<Vec<_>>(), f32::from(layout.width))
+        };
+        // The vowel sign of "कि" is drawn before its letter, and Arabic letters are joined.
+        for (before, after) in [
+            ("PDF", "किताब"),
+            ("PDF", "क्षि"),
+            ("Файл", "हिन्दी"),
+            ("«PDF", "श्री»"),
+            ("हिन्दी", "PDF"),
+            ("של", "سلام"),
+            ("سلام", "של"),
+            ("PDF של", "سلام"),
+        ] {
+            let text = format!("{before}{after}");
+            let (_, before_width) = glyphs(before, 0);
+            let (alone, after_width) = glyphs(after, 0);
+            let (together, width) = glyphs(&text, before.len());
+            assert_eq!(together, alone, "{text}");
+            assert!((width - before_width - after_width).abs() < 0.01, "{text}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn generic_monospace_uses_an_available_monospace_family() -> Result<()> {
@@ -4754,6 +4931,25 @@ mod tests {
         );
         assert_eq!(Arc::strong_count(&variable_data), variable_refs_before);
         assert_eq!(Arc::strong_count(&static_data), static_refs_before);
+    }
+
+    #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn resolves_the_configured_ui_family_only_when_requested() -> Result<()> {
+        let system = CosmicTextSystem::new("sans-serif");
+        assert!(system.0.read().font_system.db().is_empty());
+        system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let resolved = || {
+            matches!(
+                &system.0.read().system_font_fallback,
+                SystemFontFamily::Fontconfig(name) if name.get().is_some()
+            )
+        };
+        assert!(!resolved());
+        system.font_id(&Font::default())?;
+        assert!(resolved());
+        Ok(())
     }
 
     #[test]

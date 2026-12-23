@@ -286,6 +286,115 @@ fn shape(
     line
 }
 
+struct CachedLabels {
+    labels: Rc<[SharedString]>,
+    run: TextRun,
+    first: Rc<std::cell::OnceCell<Vec<std::sync::Weak<gpui::LineLayout>>>>,
+    renders: usize,
+}
+
+impl Render for CachedLabels {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        let labels = self.labels.clone();
+        let runs = [self.run.clone()];
+        let first = self.first.clone();
+        canvas(
+            move |_, window, _| {
+                let text = window.text_system();
+                let layouts = labels
+                    .iter()
+                    .map(|label| text.layout_line(label, px(12.), &runs, None));
+                if first.get().is_none() {
+                    // Сильные ссылки удержали бы строки даже при потере истории.
+                    assert!(
+                        first
+                            .set(layouts.map(|line| Arc::downgrade(&line)).collect())
+                            .is_ok()
+                    );
+                } else {
+                    layouts.for_each(drop);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+    }
+}
+
+struct LabelsParent {
+    labels: gpui::Entity<CachedLabels>,
+    redraw: bool,
+    renders: usize,
+}
+
+impl Render for LabelsParent {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        if self.redraw && self.renders > 1 {
+            gpui::App::notify(cx, self.labels.entity_id());
+        }
+        self.labels
+            .clone()
+            .cached(gpui::StyleRefinement::default().size(px(64.)))
+    }
+}
+
+fn label_frames(count: usize, redraw: bool, cx: &mut BenchAppContext) {
+    use gpui::AppContext;
+
+    let mut window = cx.add_empty_window();
+    let labels: Rc<[SharedString]> = (0..count)
+        .map(|index| SharedString::from(format!("line {index:04}")))
+        .collect();
+    let run = TextRun {
+        len: labels[0].len(),
+        font: font("IBM Plex Sans"),
+        ..Default::default()
+    };
+    let parent = window.update(|window, cx| {
+        let labels = cx.new(|_| CachedLabels {
+            labels,
+            run,
+            first: Rc::default(),
+            renders: 0,
+        });
+        window.replace_root(cx, |_, _| LabelsParent {
+            labels,
+            redraw,
+            renders: 0,
+        })
+    });
+    let mut frames = 0;
+    let mut draw = || {
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        frames += 1;
+    };
+    draw();
+    draw();
+    cx.bench_iter(|_| draw());
+    window.update(|window, cx| {
+        let parent = parent.read(cx);
+        let labels = parent.labels.read(cx);
+        assert_eq!(parent.renders, frames);
+        assert_eq!(labels.renders, if redraw { frames } else { 1 });
+        let first = labels.first.get().unwrap();
+        assert_eq!(first.len(), count);
+        assert!(first.iter().all(|line| line.strong_count() > 0));
+        window.remove_window();
+    });
+}
+
+#[gpui::bench(inputs = [64usize, 512, 4096], input_name = "replay", group = "LayoutReplay")]
+fn replay_labels(count: &usize, cx: &mut BenchAppContext) {
+    label_frames(*count, false, cx);
+}
+
+#[gpui::bench(inputs = [64usize, 512, 4096], input_name = "redraw", group = "LayoutReplay")]
+fn redraw_labels(count: &usize, cx: &mut BenchAppContext) {
+    label_frames(*count, true, cx);
+}
+
 struct TextFrame {
     line: Rc<WrappedLine>,
     renders: usize,
@@ -840,13 +949,83 @@ fn rtl_caret(case: &&str, cx: &mut BenchAppContext) {
     });
 }
 
+#[gpui::bench(inputs = ["latin", "hebrew", "arabic"], input_name = "wrapped_rows", group = "LineLayout")]
+fn wrapped_rows(case: &&str, cx: &mut BenchAppContext) {
+    use std::borrow::Cow;
+
+    let system = cx.read(|app| app.text_system().clone());
+    system
+        .add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+            )),
+        ])
+        .unwrap();
+    let font = gpui::Font {
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+            "Noto Sans Hebrew".into(),
+            "Noto Sans Arabic".into(),
+        ])),
+        ..font("IBM Plex Sans")
+    };
+    let window = WindowTextSystem::new(system);
+    let lines = (0..128)
+        .map(|i| {
+            let text = match *case {
+                "latin" => format!("The price is {i} until the end of the month"),
+                "hebrew" => format!("מחיר המוצר הוא {i} שקלים בלבד עד סוף החודש"),
+                "arabic" => format!("سعر المنتج هو {i} حتى نهاية هذا الشهر"),
+                _ => unreachable!(),
+            };
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            (SharedString::from(text), [run])
+        })
+        .collect::<Vec<_>>();
+    let shape = |(text, runs): &(SharedString, [TextRun; 1])| {
+        window
+            .shape_text(text.clone(), px(16.), runs, Some(px(120.)), None)
+            .unwrap()
+    };
+    for line in &lines {
+        assert!(shape(line)[0].row_count() > 1);
+    }
+    let paragraph = "The quick brown fox jumps over the lazy dog. ".repeat(6);
+    for i in 0..1024 {
+        let text = format!("{i} {paragraph}");
+        let runs = [TextRun {
+            len: text.len(),
+            font: gpui::font("IBM Plex Sans"),
+            ..Default::default()
+        }];
+        window.layout_line(text.as_str(), px(16.), &runs, None);
+    }
+    cx.bench_iter(|_| {
+        for line in &lines {
+            black_box(shape(line));
+        }
+    });
+}
+
 gpui::bench_group!(
     benches,
     cache_hits,
     hard_lines,
+    replay_labels,
+    redraw_labels,
     reflow,
     reflow_bidi,
     mixed_scripts,
+    wrapped_rows,
     paint,
     selection,
     query,
