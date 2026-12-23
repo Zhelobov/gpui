@@ -1,0 +1,57 @@
+name: Check startup and first frame of another Metal window
+on:
+  push:
+    branches: [checks/metal-startup-sample]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 42
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            if ! xcodebuild -downloadComponent MetalToolchain || ! xcrun metal --version; then
+              flags="--features gpui_renderer_metal/runtime_shaders"
+            fi
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+      - name: Build and verify each pixel from 64x64 frames
+        run: |
+          cargo build --locked --release --manifest-path startup/Cargo.toml $FLAGS
+          python3 - <<'PY'
+          import subprocess,statistics
+          for n in [2,6,36,36,36]:
+              r = subprocess.run(['/usr/bin/time','-l','startup/target/release/renderer-startup',str(n)],check=True,timeout=180,capture_output=True,text=True)
+              print(r.stdout)
+              print(r.stderr)
+              data = [list(map(int,l.split()[1:])) for l in r.stdout.splitlines() if l.startswith('sample ')]
+              assert len(data)==n+1
+              print('first and further median us', [x/1000 for x in data[0][1:]], [statistics.median(c)/1000 for c in zip(*(x[1:] for x in data[1:]))])
+          PY
