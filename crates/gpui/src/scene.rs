@@ -1707,7 +1707,19 @@ fn sort_in_place<T: Copy>(
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
-    if primitives.is_sorted_by_key(&key) {
+    let Some(inversion) = primitives
+        .windows(2)
+        .position(|pair| key(&pair[0]) > key(&pair[1]))
+    else {
+        return;
+    };
+    let split = inversion + 1;
+    let (left, right) = primitives.split_at(split);
+    let high = key(&left[inversion]);
+    let start = left.partition_point(|item| key(item) < high);
+    if start > 0 && key(&left[start - 1]) <= key(&right[0]) && right.is_sorted_by_key(&key) {
+        let end = right.partition_point(|item| key(item) < high);
+        primitives[start..split + end].rotate_left(split - start);
         return;
     }
 
@@ -3275,6 +3287,15 @@ impl Occluder {
         } else {
             (0., reach)
         };
+        match Self::interior(quad_index, quad, inset_x, inset_y) {
+            None if reach > 0. => Self::interior(quad_index, quad, inset_y, inset_x),
+            interior => interior,
+        }
+    }
+
+    fn interior(quad_index: usize, quad: &Quad, inset_x: f32, inset_y: f32) -> Option<Self> {
+        let bounds = quad.bounds;
+        let border = quad.border_widths;
         let mask = quad.content_mask.bounds;
         let left = (bounds.left().0 + inset_x.max(border.left.0)).max(mask.left().0) + 1.;
         let top = (bounds.top().0 + inset_y.max(border.top.0)).max(mask.top().0) + 1.;
@@ -4258,6 +4279,44 @@ mod tests {
     }
 
     #[test]
+    fn clipped_panels_keep_their_edges_and_hide_only_the_solid_strip() {
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            for portrait in [false, true] {
+                let rect = |x, y, w, h, alpha| {
+                    if portrait {
+                        test_quad(y, x, h, w, alpha)
+                    } else {
+                        test_quad(x, y, w, h, alpha)
+                    }
+                };
+                let mut panel = rect(0.25, 0.25, 480., 320., 1.);
+                panel.corner_radii = Corners::all(ScaledPixels(64.));
+                panel.corner_curve = curve;
+                panel.content_mask.bounds = rect(0.25, 0.25, 100., 320., 1.).bounds;
+                panel.border_widths = Edges::all(ScaledPixels(8.));
+                let visible = [
+                    rect(10., 10., 12., 12., 0.5),
+                    rect(12., 290., 12., 12., 0.5),
+                    rect(7., 160., 8., 10., 0.5),
+                    rect(90., 130., 10., 10., 0.5),
+                    rect(120., 150., 10., 10., 0.5),
+                ];
+                let mut scene = Scene::default();
+                for quad in visible {
+                    scene.insert_primitive(quad);
+                }
+                scene.insert_primitive(rect(16., 110., 78., 90., 0.5));
+                scene.insert_primitive(panel);
+                scene.finish();
+                assert_eq!(scene.culled_primitives(), 1);
+                for quad in visible {
+                    assert!(scene.quads.iter().any(|q| q.bounds == quad.bounds));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rounded_panel_culling_respects_corner_reach_and_backdrop_reads() {
         let culled = |curve, read| {
             let mut scene = Scene::default();
@@ -4609,6 +4668,46 @@ mod tests {
         assert_eq!(scene.culled_primitives(), 200);
         assert_eq!(scene.quads.len(), 13);
         assert!(scene.underlines.is_empty());
+    }
+
+    #[test]
+    fn one_misplaced_glyph_run_keeps_tie_order_without_sort_scratch() {
+        for page in [1, u32::MAX] {
+            for run in [1..129, 1..2, 64..70, 127..255] {
+                let mut scene = Scene::default();
+                for index in 0..256 {
+                    let texture = if run.contains(&index) || index == 255 {
+                        page
+                    } else {
+                        0
+                    };
+                    let mut sprite = make_mono_at(index as f32, 0., texture);
+                    sprite.tile.tile_id = crate::TileId(index);
+                    scene.monochrome_sprites.push(sprite);
+                }
+                let mut expected = scene.monochrome_sprites.clone();
+                expected.sort_by_key(|s| s.tile.texture_id.index);
+                scene.finish();
+                let ids = |sprites: &[MonochromeSprite]| {
+                    sprites.iter().map(|s| s.tile.tile_id).collect::<Vec<_>>()
+                };
+                assert_eq!(ids(&scene.monochrome_sprites), ids(&expected));
+                assert_eq!(scene.sort_scratch.allocated_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_keys_in_overlapping_runs_preserve_their_order() {
+        let mut scratch = SortScratch::default();
+        for pattern in 0..3_usize.pow(8) {
+            let mut items: [_; 8] =
+                std::array::from_fn(|i| ((pattern / 3_usize.pow(i as u32)) as u32 % 3, i));
+            let mut expected = items;
+            expected.sort_by_key(|item| item.0);
+            sort_in_place(&mut items, &mut scratch, |item| (item.0, 0));
+            assert_eq!(items, expected);
+        }
     }
 
     #[test]

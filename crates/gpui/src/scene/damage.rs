@@ -101,18 +101,25 @@ pub struct Damage {
 }
 
 impl Damage {
+    #[inline]
     fn add(&mut self, region: DamageRegion) {
         if region.is_empty() {
             return;
         }
         let collapsed = self.count == 0 && !self.bounds.is_empty();
         self.bounds = self.bounds.union(region);
-        if collapsed {
-            return;
+        if !collapsed {
+            self.add_region(region);
         }
+    }
+
+    fn add_region(&mut self, region: DamageRegion) {
         for prior in &mut self.regions[..self.count] {
             let joined = prior.union(region);
-            if joined.area() <= prior.area() + region.area() {
+            let extra = joined.area() - prior.area() - region.area();
+            let aligned = (prior.top == region.top && prior.bottom == region.bottom)
+                || (prior.left == region.left && prior.right == region.right);
+            if extra <= 0 || (aligned && extra <= prior.area().min(region.area()) / 4) {
                 *prior = joined;
                 return;
             }
@@ -956,6 +963,51 @@ mod tests {
             region(94, 89, 100, 100)
         );
         assert!(advance(&mut damage, &[first, second], TARGET, 3).is_empty());
+    }
+
+    #[test]
+    fn rows_and_columns_of_changes_leave_the_middle_of_the_frame_alone() {
+        for vertical in [false, true] {
+            let mut history = FrameDamage::default();
+            let tiles = (0..12)
+                .map(|i| {
+                    let along = (i / 2) as f32 * 15. + 1.;
+                    let across = (i % 2) as f32 * 88. + 1.;
+                    if vertical {
+                        quad(across, along)
+                    } else {
+                        quad(along, across)
+                    }
+                })
+                .collect::<Vec<_>>();
+            for _ in 0..3 {
+                advance(&mut history, &[], TARGET, 3);
+            }
+            let expected = if vertical {
+                [region(0, 0, 12, 87), region(88, 0, 100, 87)]
+            } else {
+                [region(0, 0, 87, 12), region(0, 88, 87, 100)]
+            };
+            for _ in 0..3 {
+                let changed = redraw(&mut history, &tiles, TARGET, 3);
+                let parts = changed.separate_regions();
+                assert_eq!(parts.len(), 2);
+                for band in expected {
+                    assert!(parts.contains(&band));
+                }
+                assert!(changed.sparse_regions().is_some());
+            }
+            assert!(advance(&mut history, &tiles, TARGET, 3).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_small_change_does_not_extend_a_long_band_across_a_wide_gap() {
+        let mut damage = Damage::default();
+        damage.add(region(0, 0, 80, 10));
+        damage.add(region(83, 0, 93, 10));
+        damage.add(region(0, 14, 80, 24));
+        assert_eq!(damage.separate_regions().len(), 3);
     }
 
     #[test]
