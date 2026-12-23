@@ -1231,12 +1231,111 @@ fn bin_winding_paths(criterion: &mut criterion::Criterion<gpui::BenchMeasurement
     group.finish();
 }
 
+fn nested_replay(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("Primitives/replay");
+    for (name, rows, glyphs, nested) in [
+        ("captions", 100usize, 20usize, true),
+        ("lines", 32, 80, true),
+        ("short", 8, 5, true),
+        ("cards", 100, 0, true),
+        ("flat", 100, 20, false),
+        ("many", 256, 80, true),
+    ] {
+        let mut fixture = None;
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(criterion::BenchmarkId::new(name, rows), |bencher| {
+            let (mut_scene, replay) = fixture.get_or_insert_with(|| {
+                let mut groups = Vec::new();
+                for i in 0..rows {
+                    let x = (i % 10) as f32 * 170.5;
+                    let y = (i / 10) as f32 * 90.75;
+                    let rect = |dx: f32, dy: f32, w: f32, h: f32| {
+                        Bounds::new(point(px(x + dx), px(y + dy)), size(px(w), px(h))).scale(1.)
+                    };
+                    let content_mask = ContentMask {
+                        bounds: rect(1.25, 0., 160., 80.),
+                    };
+                    let mut line = vec![gpui::Primitive::from(Quad {
+                        bounds: rect(0., 0., 163., 87.),
+                        content_mask,
+                        background: hsla(0.7, 0.5, 0.4, 0.42).into(),
+                        ..Default::default()
+                    })];
+                    let mut tile = glyph_tile(i);
+                    tile.texture_id.kind = AtlasTextureKind::Polychrome;
+                    tile.texture_id.index = 0;
+                    line.push(
+                        gpui::PolychromeSprite {
+                            order: 0,
+                            corner_curve: Default::default(),
+                            pad: 0,
+                            tile,
+                            grayscale: false.into(),
+                            opacity: 0.87,
+                            bounds: rect(-3., 12., 32., 32.),
+                            content_mask,
+                            corner_radii: Corners::default(),
+                        }
+                        .into(),
+                    );
+                    for j in 0..glyphs {
+                        let mut tile = glyph_tile(i * glyphs + j);
+                        tile.texture_id.index = 0;
+                        let bounds = rect(
+                            31. + (j % 16) as f32 * 8.,
+                            4. + (j / 16) as f32 * 15.,
+                            8.,
+                            14.,
+                        );
+                        if i % 4 == 0 {
+                            tile.texture_id.kind = AtlasTextureKind::Subpixel;
+                            line.push(
+                                gpui::SubpixelSprite {
+                                    order: 0,
+                                    pad: 0,
+                                    tile,
+                                    bounds,
+                                    content_mask,
+                                    color: gpui::white(),
+                                    transformation: TransformationMatrix::unit(),
+                                }
+                                .into(),
+                            );
+                        } else {
+                            line.push(
+                                gpui::MonochromeSprite {
+                                    order: 0,
+                                    animation: Default::default(),
+                                    tile,
+                                    bounds,
+                                    content_mask,
+                                    color: gpui::white(),
+                                    transformation: TransformationMatrix::unit(),
+                                }
+                                .into(),
+                            );
+                        }
+                    }
+                    groups.push(line);
+                }
+                (Scene::default(), Scene::bench_record_groups(groups, nested))
+            });
+            report.iter(bencher, || {
+                replay(mut_scene);
+                black_box(&*mut_scene);
+            });
+        });
+        report.print("  ");
+    }
+    group.finish();
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths
+    targets = nested_replay, paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths
 );
 gpui::bench_main!(benches);
