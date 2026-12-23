@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [ubuntu-24.04]
+        host: [ubuntu-24.04, macos-26-intel]
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     env:
@@ -31,13 +31,29 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
           git rev-parse HEAD
-      - name: Verify the previous join grows the retained buffer
+      - name: Check the prefix, its join and the cache
         shell: bash
         run: |
-          if cargo test --locked -p gpui --lib -- continued_line_ --test-threads=1 > old.log 2>&1; then
-            tail -15 old.log
-            exit 1
-          fi
-          tail -32 old.log
-          grep -q 'continued_line_allocates_the_joined_run_once .* FAILED' old.log
-          grep -q 'continued_line_rechecks_order_after_cutting_off_the_tail .* ok' old.log
+          opts=()
+          if [[ "$RUNNER_OS" == macOS ]]; then opts=(--features gpui_platform/runtime_shaders); fi
+          cargo test --locked -p gpui "${opts[@]}" --lib -- text_system::line_layout::tests cached_view --test-threads=1
+      - name: Smoke test growing paragraphs and mixed scripts
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          features=bench-support
+          if [[ "$RUNNER_OS" == macOS ]]; then features=bench-support,runtime_shaders; fi
+          cargo tree --locked -p gpui_platform -e normal,build,dev,features --features "$features" > "$RUNNER_TEMP/bench-tree"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/bench-tree"; then exit 1; fi
+          cargo bench --profile dev --locked -p gpui_platform --features "$features" --bench line_layout --no-run
+          python3 - "$features" <<'PY'
+          import subprocess,sys
+          subprocess.run(["cargo","bench","--profile","dev","--locked","-p","gpui_platform","--features",sys.argv[1],"--bench","line_layout","--","--test","LineLayout/(growing|mixed_scripts)"],timeout=235,check=True)
+          PY
+      - name: Check the real text backend
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          features=test-support
+          if [[ "$RUNNER_OS" == macOS ]]; then features=test-support,runtime_shaders; fi
+          cargo test --locked -p gpui_platform --features "$features" --test text_system -- --test-threads=1
