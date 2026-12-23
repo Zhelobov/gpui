@@ -220,7 +220,7 @@ impl FrameDamage {
         };
         let has_outside_content = has_outside_content(scene);
         let painted = if has_outside_content {
-            Vec::new()
+            Snapshot::Rebuilt(Vec::new())
         } else {
             painted_in_order(scene, &self.painted)
         };
@@ -239,7 +239,7 @@ impl FrameDamage {
             match atlas {
                 AtlasChanges::Tiles(_) => {
                     let mut add = |region: DamageRegion| changed.add(region.intersect(whole));
-                    changed_primitives(&self.painted, &painted, &mut add);
+                    painted.changes(&self.painted, &mut add);
                     repainted_tiles(scene, atlas, add);
                 }
                 AtlasChanges::Everything => changed.add(whole),
@@ -249,7 +249,7 @@ impl FrameDamage {
                 self.recent.pop_front();
             }
         }
-        self.painted = painted;
+        painted.apply(&mut self.painted);
         let mut redraw = Damage::default();
         for frame in &self.recent {
             for &region in frame.regions() {
@@ -260,57 +260,132 @@ impl FrameDamage {
     }
 }
 
-fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Vec<Painted> {
-    let mut painted = Vec::with_capacity(scene.len());
+enum Snapshot {
+    Unchanged,
+    Single(usize, Painted),
+    Rebuilt(Vec<Painted>),
+}
+
+impl Snapshot {
+    fn record(
+        &mut self,
+        previous: &[Painted],
+        index: usize,
+        key: u64,
+        region: impl FnOnce() -> DamageRegion,
+    ) {
+        if let Some(last) = previous.get(index).filter(|last| last.key == key) {
+            if let Self::Rebuilt(items) = self {
+                items.push(*last);
+            }
+            return;
+        }
+
+        let item = Painted {
+            key,
+            region: region(),
+        };
+        match self {
+            Self::Unchanged => *self = Self::Single(index, item),
+            Self::Single(first, replacement) => {
+                let mut items = Vec::with_capacity(previous.len());
+                items.extend_from_slice(&previous[..index]);
+                items[*first] = *replacement;
+                items.push(item);
+                *self = Self::Rebuilt(items);
+            }
+            Self::Rebuilt(items) => items.push(item),
+        }
+    }
+
+    fn changes(&self, previous: &[Painted], mut add: impl FnMut(DamageRegion)) {
+        match self {
+            Self::Unchanged => {}
+            Self::Single(index, item) => {
+                add(previous[*index].region);
+                add(item.region);
+            }
+            Self::Rebuilt(items) => changed_primitives(previous, items, add),
+        }
+    }
+
+    fn apply(self, previous: &mut Vec<Painted>) {
+        match self {
+            Self::Unchanged => {}
+            Self::Single(index, item) => previous[index] = item,
+            Self::Rebuilt(items) => *previous = items,
+        }
+    }
+}
+
+fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Snapshot {
+    let count = scene.len();
+    let mut painted = if count == previous.len() {
+        Snapshot::Unchanged
+    } else {
+        Snapshot::Rebuilt(Vec::with_capacity(count))
+    };
+    let mut index = 0;
     for batch in scene.batches() {
         let mut push_sprite =
             |key,
              bounds: &Bounds<ScaledPixels>,
              mask: &ContentMask<ScaledPixels>,
              transformation: &TransformationMatrix| {
-                let region = match previous.get(painted.len()) {
-                    Some(last) if last.key == key => last.region,
-                    _ => sprite_region(bounds, mask, transformation),
-                };
-                painted.push(Painted { key, region });
+                painted.record(previous, index, key, || {
+                    sprite_region(bounds, mask, transformation)
+                });
+                index += 1;
             };
         match batch {
             PrimitiveBatch::Shadows(range) => {
-                painted.extend(scene.shadows[range].iter().map(|shadow| Painted {
-                    key: key(
+                for shadow in &scene.shadows[range] {
+                    let key = key(
                         0,
                         &Shadow {
                             order: 0,
                             ..*shadow
                         },
-                    ),
-                    region: DamageRegion::painted(&shadow.bounds, &shadow.content_mask),
-                }))
+                    );
+                    painted.record(previous, index, key, || {
+                        DamageRegion::painted(&shadow.bounds, &shadow.content_mask)
+                    });
+                    index += 1;
+                }
             }
             PrimitiveBatch::Quads(range) => {
-                painted.extend(scene.quads[range].iter().map(|quad| Painted {
-                    key: key(1, &Quad { order: 0, ..*quad }),
-                    region: DamageRegion::painted(&quad.bounds, &quad.content_mask),
-                }))
+                for quad in &scene.quads[range] {
+                    let key = key(1, &Quad { order: 0, ..*quad });
+                    painted.record(previous, index, key, || {
+                        DamageRegion::painted(&quad.bounds, &quad.content_mask)
+                    });
+                    index += 1;
+                }
             }
             PrimitiveBatch::Paths(range) => {
-                painted.extend(scene.paths[range].iter().map(|path| Painted {
+                for path in &scene.paths[range] {
                     // При общей геометрии у каждой отрисовки свои цвет, маска и правило заливки.
-                    key: key(2, &(&path.paint, path.tiles.geometry_key())),
-                    region: DamageRegion::painted(&path.bounds(), path.content_mask()),
-                }))
+                    let key = key(2, &(&path.paint, path.tiles.geometry_key()));
+                    painted.record(previous, index, key, || {
+                        DamageRegion::painted(&path.bounds(), path.content_mask())
+                    });
+                    index += 1;
+                }
             }
             PrimitiveBatch::Underlines(range) => {
-                painted.extend(scene.underlines[range].iter().map(|underline| Painted {
-                    key: key(
+                for underline in &scene.underlines[range] {
+                    let key = key(
                         3,
                         &Underline {
                             order: 0,
                             ..*underline
                         },
-                    ),
-                    region: DamageRegion::painted(&underline.bounds, &underline.content_mask),
-                }))
+                    );
+                    painted.record(previous, index, key, || {
+                        DamageRegion::painted(&underline.bounds, &underline.content_mask)
+                    });
+                    index += 1;
+                }
             }
             PrimitiveBatch::MonochromeSprites { range, .. } => {
                 for sprite in &scene.monochrome_sprites[range] {
@@ -827,6 +902,36 @@ mod tests {
         assert_eq!(
             matches(&before, &after),
             [(1, 0), (0, 1), (5, 2), (6, 4), (2, 5), (4, 7)]
+        );
+    }
+
+    #[test]
+    fn unchanged_frames_and_single_edits_reuse_the_snapshot() {
+        let mut damage = FrameDamage::default();
+        let still = [quad(1., 1.), quad(20., 1.), quad(40., 1.)];
+        let mut next = still;
+        next[1] = quad(30., 10.);
+        advance(&mut damage, &still, TARGET, 2);
+        let storage = damage.painted.as_ptr();
+        advance(&mut damage, &still, TARGET, 2);
+        assert_eq!(storage, damage.painted.as_ptr());
+        let changed = region(19, 0, 41, 21);
+        assert_eq!(advance(&mut damage, &next, TARGET, 2), changed);
+        assert_eq!(storage, damage.painted.as_ptr());
+        assert_eq!(advance(&mut damage, &next, TARGET, 2), changed);
+        assert!(advance(&mut damage, &next, TARGET, 2).is_empty());
+        next[0] = quad(1., 40.);
+        next[2] = quad(70., 1.);
+        let changes = redraw(&mut damage, &next, TARGET, 1);
+        assert_eq!(changes.bounds, region(0, 0, 81, 51));
+        assert!(advance(&mut damage, &next, TARGET, 1).is_empty());
+        assert_eq!(
+            advance(&mut damage, &next[..2], TARGET, 1),
+            region(69, 0, 81, 12)
+        );
+        assert_eq!(
+            advance(&mut damage, &next, TARGET, 1),
+            region(69, 0, 81, 12)
         );
     }
 
