@@ -292,7 +292,7 @@ impl EffectRenderer {
                 bounds: effect.bounds,
             },
         };
-        self.effects.begin_frame_keeping(IDLE_ENCODES);
+        self.effects.begin_frame_keeping(IDLE_ENCODES, None);
         // Fail before anything is encoded if the effect can't run.
         let result = self
             .effects
@@ -338,14 +338,23 @@ impl EffectRenderer {
 
 impl Effects {
     /// Starts a frame of a scene, dropping temporary textures that the last frames didn't use.
-    pub(super) fn begin_frame(&mut self) {
-        self.begin_frame_keeping(IDLE_FRAMES);
+    pub(super) fn begin_frame(&mut self, target: &ProtocolObject<dyn MTLTexture>) {
+        self.begin_frame_keeping(IDLE_FRAMES, Some(target));
     }
 
-    fn begin_frame_keeping(&mut self, idle: u64) {
+    fn begin_frame_keeping(&mut self, idle: u64, target: Option<&ProtocolObject<dyn MTLTexture>>) {
         self.frame += 1;
         let frame = self.frame;
-        self.pool.retain(|pooled| frame - pooled.last_frame <= idle);
+        self.pool.retain(|pooled| {
+            let age = frame - pooled.last_frame;
+            if age == idle
+                && let PoolKey::Snapshot(size, _) = pooled.key
+                && let Some(target) = target
+            {
+                return size == [target.width(), target.height()];
+            }
+            age <= idle
+        });
         self.release_dead_images();
     }
 
@@ -1726,6 +1735,46 @@ mod tests {
             encoder.encode(&effect, &frame, commands)
         })?;
         assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_copies_reuse_alternating_sizes_and_expire_on_resize() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let draw = |renderer: &mut MetalRenderer, side| -> Result<_> {
+            let mut scene = background();
+            scene.insert_primitive(effect_primitive(test_effects::inversion(
+                AREA,
+                [side, side],
+            )));
+            scene.finish();
+            let size = size(DevicePixels(side as i32), DevicePixels(side as i32));
+            let image = renderer.render_scene_to_image(&scene, size)?;
+            let copies: Vec<_> = renderer
+                .effects
+                .pool
+                .iter()
+                .filter_map(|pooled| {
+                    if let PoolKey::Snapshot([width, _], _) = pooled.key {
+                        Some(width)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            Ok((copies, image))
+        };
+        let (copies, first) = draw(&mut renderer, 64)?;
+        assert_eq!(copies, [64]);
+        let (copies, _) = draw(&mut renderer, 80)?;
+        assert_eq!(copies, [64, 80]);
+        let (copies, again) = draw(&mut renderer, 64)?;
+        assert_eq!(copies, [64, 80]);
+        assert!(first == again);
+        let (copies, _) = draw(&mut renderer, 96)?;
+        assert_eq!(copies, [64, 96]);
+        let (copies, _) = draw(&mut renderer, 112)?;
+        assert_eq!(copies, [96, 112]);
         Ok(())
     }
 
