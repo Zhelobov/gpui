@@ -3667,12 +3667,11 @@ const fn arc_bytes<T>() -> usize {
 impl CacheKey {
     /// Bytes retained by this key and its map entry with a value of type `V`.
     fn entry_bytes<V>(&self) -> usize {
-        let runs = if self.runs.spilled() {
-            self.runs.capacity() * size_of::<FontRun>()
-        } else {
-            0
+        let inputs = match self.constraint {
+            LineConstraint::Unwrapped { .. } => self.text.len() + self.runs.heap_bytes(),
+            LineConstraint::Wrapped { .. } => 0,
         };
-        arc_bytes::<Self>() + size_of::<(Arc<Self>, V)>() + self.text.len() + runs
+        arc_bytes::<Self>() + size_of::<(Arc<Self>, V)>() + inputs
     }
 }
 
@@ -4419,7 +4418,7 @@ impl LineLayoutCache {
         let key = CacheKey {
             text,
             font_size,
-            runs: SmallVec::from(runs),
+            runs: CachedFontRuns::new(runs),
             constraint: LineConstraint::Unwrapped { force_width },
             used: AtomicBool::new(false),
         };
@@ -4540,13 +4539,14 @@ fn is_simple_ltr(text: &str) -> bool {
 fn unchanged_len(key: &CacheKey, text: &str, runs: &[FontRun]) -> usize {
     if !key
         .runs
+        .as_slice()
         .iter()
         .all(|old| runs.iter().any(|run| run.font_id == old.font_id))
     {
         return 0;
     }
     let mut runs_len = 0;
-    for (old, new) in key.runs.iter().zip(runs) {
+    for (old, new) in key.runs.as_slice().iter().zip(runs) {
         if old.font_id != new.font_id {
             break;
         }
@@ -4618,11 +4618,43 @@ enum LineConstraint {
     },
 }
 
+#[derive(Clone, Debug)]
+enum CachedFontRuns {
+    Empty,
+    Single(FontRun),
+    Shared(Arc<[FontRun]>),
+}
+
+impl CachedFontRuns {
+    fn new(runs: &[FontRun]) -> Self {
+        match runs {
+            [] => Self::Empty,
+            [run] => Self::Single(*run),
+            _ => Self::Shared(Arc::from(runs)),
+        }
+    }
+
+    fn as_slice(&self) -> &[FontRun] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(run) => std::slice::from_ref(run),
+            Self::Shared(runs) => runs,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::Single(_) => 0,
+            Self::Shared(runs) => 2 * size_of::<usize>() + std::mem::size_of_val(runs.as_ref()),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CacheKey {
     text: SharedString,
     font_size: Pixels,
-    runs: SmallVec<[FontRun; 1]>,
+    runs: CachedFontRuns,
     constraint: LineConstraint,
     used: AtomicBool,
 }
@@ -4747,7 +4779,7 @@ mod tests {
         let key = || CacheKey {
             text: SharedString::new("line"),
             font_size: px(14.),
-            runs: SmallVec::new(),
+            runs: CachedFontRuns::Empty,
             constraint: LineConstraint::Unwrapped { force_width: None },
             used: AtomicBool::new(false),
         };
@@ -7864,7 +7896,7 @@ mod tests {
         let key = CacheKey {
             text: text.into(),
             font_size: layout.font_size,
-            runs: SmallVec::from_slice(&runs),
+            runs: CachedFontRuns::new(&runs),
             constraint: LineConstraint::Unwrapped { force_width: None },
             used: AtomicBool::new(false),
         };
