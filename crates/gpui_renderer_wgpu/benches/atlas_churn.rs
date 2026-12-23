@@ -12,6 +12,11 @@ const SPRITES: usize = 10_000;
 const PASSES: usize = 5;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--spans") {
+        return gpui_renderer_wgpu::WgpuHeadlessRenderer::exercise_spans(
+            std::env::args().nth(2).unwrap().parse().unwrap(),
+        );
+    }
     let (adapter_name, device, queue) = gpui::block_on(async {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
