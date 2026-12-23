@@ -1,0 +1,117 @@
+name: Check fixed storage for isolated frame replacements
+on:
+  push:
+    branches: [checks/sparse-replacement-slots]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Build both versions and compare the size of the primitives bench
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene/damage.rs
+          git restore --source=HEAD~2 --worktree -- "$src"
+          for v in A B; do
+            if [[ "$v" == B ]];then git restore --worktree -- "$src";fi
+
+            sha256sum "$src" crates/gpui_platform/benches/primitives.rs
+            cargo bench --locked -p gpui_platform --features bench-support --bench primitives --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/compile"
+            bin=$(jq -r 'select(.target.name=="primitives" and .executable!=null)|.executable' "$RUNNER_TEMP/compile")
+            cp "$bin" "$RUNNER_TEMP/$v"
+            size "$RUNNER_TEMP/$v"
+          done
+          git restore --worktree -- "$src"
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1;fi
+          git diff --exit-code
+      - name: Verify all stock damage scenes and glyph cases before timing
+        run: |
+          set -euo pipefail
+          for v in A B; do
+            timeout -k 5s 170s "$RUNNER_TEMP/$v" --test 'FrameDamage/'
+            timeout -k 5s 170s "$RUNNER_TEMP/$v" --bench --quick --noplot 'FrameDamage/'
+          done
+      - name: Compare six alternating pairs
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4 5 6; do
+            if (( i % 2 )); then order="A B"; else order="B A"; fi
+            for v in $order; do
+              tag="run-$i-$v"
+              echo "$tag"
+              /usr/bin/time -f %M -o "$RUNNER_TEMP/$tag.peak" timeout -k 5s 180s "$RUNNER_TEMP/$v" --bench --noplot --warm-up-time 0.3 --measurement-time 1.1 --sample-size 24 --nresamples 5000 --save-baseline "$tag" 'FrameDamage/' > "$RUNNER_TEMP/$tag.log" 2>&1 || { tail -26 "$RUNNER_TEMP/$tag.log"; exit 1; }
+              grep -E '^FrameDamage/|^  allocated bytes per iteration|^  allocations per iteration|^GPUI bench report|time:   ' "$RUNNER_TEMP/$tag.log" || true
+            done
+          done
+          python3 - <<'PY'
+          import json,math,os
+          from pathlib import Path
+          from statistics import median
+          root=Path('target/criterion')
+          out=Path(os.environ['RUNNER_TEMP'])
+          labels=['run-%s-%s'%(i,j) for i in range(1,7) for j in ('A','B')]
+          def examine(label,case):
+              s=json.loads((case/label/'sample.json').read_text())
+              t=sorted(y/x/1000 for x,y in zip(s['iters'],s['times']))
+              assert len(t)==24
+              return median(t), t[math.ceil(0.95*len(t))-1]
+          def pairwise(values):
+              a=median(values[0::2]);b=median(values[1::2]);return f'{a:.4f} to {b:.4f} ({(b/a-1)*100:+.2f}%)'
+          cases=sorted(p.parent.parent for p in root.rglob('run-1-A/sample.json'))
+          for case in cases:
+              v=list(zip(*(examine(l,case) for l in labels)))
+              print(str(case),'median us',pairwise(v[0]),'p95 us',pairwise(v[1]),'wins',*(sum(a>b for a,b in zip(w[::2],w[1::2])) for w in v),[round(f,3) for f in v[1]])
+          print('peak KiB',pairwise([int((out/(label+'.peak')).read_text().strip()) for label in labels]))
+          assert len(cases)==23
+          PY
+      - name: Verify that the test rejects moves disguised as replacements
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene/damage.rs
+          git restore --worktree -- "$src"
+          sed -i 's/if before.iter().any(|old| old.key == after\[index\].key)/if false/' "$src"
+          if cargo test --release --locked -p gpui --lib isolated_edits_leave_repeated_neighbors_in_paint_order > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'isolated_edits_leave_repeated_neighbors_in_paint_order ... FAILED' "$RUNNER_TEMP/red"
+      - name: Test GPUI and WGPU including partial redraw
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui/src/scene/damage.rs
+          git restore --source HEAD~ --worktree -- crates/gpui_platform/benches/primitives.rs
+          cargo test --release --locked -p gpui --lib -- --test-threads=2
+          cargo test --release --locked -p gpui_renderer_wgpu --lib -- --test-threads=1
