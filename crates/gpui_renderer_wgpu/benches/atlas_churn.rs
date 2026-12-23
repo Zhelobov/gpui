@@ -31,6 +31,14 @@ fn main() {
         )
     });
     println!("adapter: {adapter_name}");
+    if std::env::args().nth(1).as_deref() == Some("--shelves") {
+        shelves(
+            &device,
+            &queue,
+            std::env::args().nth(2).unwrap().parse().unwrap(),
+        );
+        return;
+    }
 
     if let Some(format) = std::env::args().find_map(|arg| match arg.as_str() {
         "--large-image" => Some(wgpu::TextureFormat::Rgba8Unorm),
@@ -228,4 +236,107 @@ fn thread_cpu_ns() -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 fn thread_cpu_ns() -> Option<u64> {
     None
+}
+
+fn shelves(device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, frames: usize) {
+    let key = |i: usize, emoji: bool| {
+        AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(i as u32 + 1),
+            font_size: Pixels::from(16.),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.,
+            is_emoji: emoji,
+            subpixel_rendering: false,
+            dilation: 0,
+        })
+    };
+    let poll = || device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let data = vec![0x82u8; 128 * 128 * 4];
+    for (mode, n) in [
+        ("single", 32usize),
+        ("single", 128),
+        ("chat", 128),
+        ("icons", 128),
+        ("emoji", 64),
+        ("many", 256),
+        ("many", 1024),
+    ] {
+        let atlas = WgpuAtlas::new(
+            device.clone(),
+            queue.clone(),
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
+        let mut times = Vec::new();
+        let mut peak = 0;
+        let mut high = 0;
+        let mut occupancy = 0;
+        let mut num = 0;
+        let mut pages = 0;
+        let mut padding = 0;
+        for frame in 0..frames + 6 {
+            let emoji = mode == "emoji";
+            let mut keys = Vec::new();
+            for i in 0..n {
+                let (w, h) = match mode {
+                    "single" => (12, 16),
+                    "chat" => (5 + i * 7 % 12, [12, 16, 19, 24][i % 4]),
+                    "icons" => (24, 24),
+                    "emoji" => (32, 32),
+                    "many" => (8 + i * 7 % 18, 8 + i * 13 % 109),
+                    _ => unreachable!(),
+                };
+                let bytes = w * h * if emoji { 4 } else { 1 };
+                let sz = gpui::size(DevicePixels(w as i32), DevicePixels(h as i32));
+                keys.push((key(i + frame * n, emoji), sz, &data[..bytes]));
+            }
+            let mut misses = 0;
+            let begin = thread_cpu_ns().unwrap();
+            for (k, sz, b) in &keys {
+                atlas
+                    .get_or_insert_with(k.clone(), &mut || {
+                        misses += 1;
+                        Ok(Some((*sz, Cow::Borrowed(*b))))
+                    })
+                    .unwrap()
+                    .unwrap();
+                if frame == 0 {
+                    let (active, used, _) = atlas.open_strips_for_bench();
+                    peak = peak.max(active);
+                    high = high.max(used);
+                    occupancy += used;
+                    num += 1;
+                }
+            }
+            let inserted = thread_cpu_ns().unwrap() - begin;
+            if frame == 0 {
+                padding = atlas.open_strips_for_bench().2;
+            }
+            atlas.before_frame();
+            queue.submit([]);
+            let submitted = thread_cpu_ns().unwrap() - begin;
+            assert_eq!(misses, n);
+            poll();
+            pages = pages.max(atlas.memory_stats().total_bytes());
+            if frame >= 6 {
+                times.push((inserted, submitted));
+            }
+            for (k, _, _) in &keys {
+                atlas.remove(k);
+            }
+            atlas.before_frame();
+            queue.submit([]);
+            poll();
+        }
+        let tail = (frames * 95).div_ceil(100) - 1;
+        times.sort_unstable_by_key(|x| x.0);
+        let a = times[frames / 2].0;
+        let b = times[tail].0;
+        times.sort_unstable_by_key(|x| x.1);
+        println!(
+            "Shelf {mode} {n} {frames} {peak} {high} {occupancy} {num} {padding} {pages} {a} {b} {} {}",
+            times[frames / 2].1,
+            times[tail].1
+        );
+    }
 }
