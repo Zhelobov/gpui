@@ -921,6 +921,77 @@ mod tests {
     }
 
     #[test]
+    fn rotated_sprite_motion_preserves_the_far_corner_and_matches_a_full_draw() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        let opaque = gpui::WindowBackgroundAppearance::Opaque;
+        renderer.try_resize(device_size(640, 480))?;
+        let background = || solid_quad(0., 0., 640., 480., gpui::green());
+        let mark = || solid_quad(560., 400., 48., 48., gpui::red());
+        let size = device_size(32, 32);
+        let key = AtlasKey::Svg(gpui::RenderSvgParams {
+            path: "test/arrow".into(),
+            size,
+        });
+        let alpha: Vec<u8> = (0..1024)
+            .map(|p| if p % 32 < 7 || p / 32 < 11 { 255 } else { 42 })
+            .collect();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(key, &mut || Ok(Some((size, alpha.as_slice().into()))))?
+            .unwrap();
+        let empty = scene(&[background().into()]);
+        renderer.render_changes(&empty, CLEAR_COLOR, 1)?;
+        renderer.render_region(
+            &scene(&[background().into(), mark().into()]),
+            CLEAR_COLOR,
+            None,
+        )?;
+        for n in 0..96 {
+            let t = n as f32 * 0.18;
+            let position = gpui::point(
+                ScaledPixels(108.25 + 32. * t.cos()),
+                ScaledPixels(204.25 + 32. * t.sin()),
+            );
+            let matrix = gpui::TransformationMatrix::unit()
+                .translate(position)
+                .rotate(gpui::Radians(t))
+                .scale(gpui::size(if n % 3 == 0 { -0.75 } else { 1.25 }, 1.375));
+            let bounds = if n % 4 == 0 {
+                scaled_bounds(95.25, 162.125, 372.5, 138.)
+            } else {
+                scaled_bounds(0., 0., 640., 480.)
+            };
+            let icon = gpui::MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile,
+                bounds: scaled_bounds(-16., -16., 32., 32.),
+                content_mask: ContentMask { bounds },
+                color: gpui::white(),
+                transformation: matrix,
+            };
+            let visible: gpui::Primitive = icon.into();
+            renderer.render_changes(
+                &scene(&[background().into(), visible.clone()]),
+                CLEAR_COLOR,
+                1,
+            )?;
+            let partial = renderer.read_render_target(opaque)?;
+            renderer.render_region(
+                &scene(&[background().into(), visible, mark().into()]),
+                CLEAR_COLOR,
+                None,
+            )?;
+            let full = renderer.read_render_target(opaque)?;
+            assert!(
+                partial == full,
+                "partial redraw lost the marker or changed pixels on frame {n}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sprites_are_redrawn_when_their_atlas_tile_is_replaced() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
         renderer.try_resize(device_size(64, 64))?;
