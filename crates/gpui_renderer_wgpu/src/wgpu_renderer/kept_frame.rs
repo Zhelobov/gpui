@@ -71,6 +71,16 @@ impl WgpuRendererCore {
             .map(Bounds::from)
             .collect::<SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>>();
         let regions = effect::cover_reads(scene, &regions, size);
+        #[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+        {
+            LAST_AREA.set(
+                regions
+                    .iter()
+                    .map(|r| i64::from(r.size.width.0) * i64::from(r.size.height.0))
+                    .sum(),
+            );
+            LAST_CUTS.set(regions.len());
+        }
         let changed = regions
             .iter()
             .map(|region| f64::from(region.size.width.0) * f64::from(region.size.height.0))
@@ -757,6 +767,188 @@ mod tests {
         resize_surface(&mut renderer, 128, 96);
         let (partial, full) = partial_and_full(&mut renderer, &red)?;
         assert!(partial == full);
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+thread_local! { static LAST_CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };static LAST_AREA: std::cell::Cell<i64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+impl super::WgpuHeadlessRenderer {
+    pub fn exercise_motion(total: usize, style: &str) -> anyhow::Result<()> {
+        use gpui::{
+            AtlasKey, ContentMask, ImageId, PlatformAtlas, PlatformHeadlessRenderer,
+            PolychromeSprite, RenderImageParams, ScaledPixels, point, size,
+        };
+        use std::{borrow::Cow, time::Instant};
+        let mut renderer = Self::new()?;
+        let info = renderer.context.adapter.get_info();
+        println!("adapter {} {:?}", info.name, info.device_type);
+        let width = 1920;
+        let height = 1080;
+        let extent = size(DevicePixels(width), DevicePixels(height));
+        let texture = renderer
+            .core
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("grid-surface"),
+                size: wgpu::Extent3d {
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: renderer.core.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&Default::default());
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            )
+        };
+        let atlas = renderer.core.atlas.clone();
+        let changes: Vec<usize> = (0..336)
+            .filter(|&i| {
+                let x = i % 24;
+                let y = i / 24;
+                match style {
+                    "one" => i == 0,
+                    "few" => (y == 0 || y == 13) && x < 3,
+                    "ends" => (y == 0 || y == 13) && x < 12,
+                    "rows" => y == 0 || y == 13,
+                    "rails" => x == 0 || x == 23,
+                    "band" => y == 6,
+                    "scattered" => x % 7 == 0 && y % 4 == 0,
+                    "busy" => true,
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
+        let size_of_tile = size(DevicePixels(32), DevicePixels(32));
+        let key = |i| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(i),
+                frame_index: 0,
+            })
+        };
+        let add = |i: usize, phase: usize| {
+            let pixels = (0..32 * 32)
+                .flat_map(|p| {
+                    [
+                        (i * 19 + phase * 47) as u8,
+                        (p % 32) as u8,
+                        (p / 32 * 35 + i * 2 + phase * 15) as u8,
+                        255,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            atlas
+                .get_or_insert_with(key(i), &mut || {
+                    Ok(Some((size_of_tile, Cow::Borrowed(pixels.as_slice()))))
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let mut tiles: Vec<_> = (0..336).map(|i| add(i, 0)).collect();
+        let mut scene = Scene::default();
+        let mut elapsed = Vec::new();
+        let mut areas = Vec::new();
+        let mut kept = 0;
+        let mut cuts = Vec::new();
+        let check = std::env::var_os("ALL_PIXELS").is_some();
+        let mask = ContentMask {
+            bounds: rect(0., 0., 1920., 1080.),
+        };
+        let mut reused = 0;
+        for frame in 0..(total + 8) {
+            if frame > 0 {
+                for &i in &changes {
+                    atlas.remove(&key(i));
+                    let new = add(i, frame);
+                    reused += usize::from(new.texture_id == tiles[i].texture_id);
+                    tiles[i] = new;
+                }
+            }
+            scene.clear();
+            scene.insert_primitive(Quad {
+                bounds: mask.bounds,
+                content_mask: mask,
+                background: gpui::green().into(),
+                ..Default::default()
+            });
+            for (i, &tile) in tiles.iter().enumerate() {
+                let x = 27.25 + (i % 24) as f32 * 78.;
+                let y = 13.125 + (i / 24) as f32 * 76.;
+                scene.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 0.91,
+                    bounds: rect(x, y, 67.5, 62.25),
+                    content_mask: mask,
+                    corner_radii: gpui::Corners::all(ScaledPixels(15.)),
+                });
+            }
+            scene.finish();
+            let start = Instant::now();
+            renderer
+                .core
+                .render_changes(&scene, &texture, &view, wgpu::Color::BLACK)?;
+            renderer
+                .core
+                .resources
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let ns = start.elapsed().as_nanos();
+            if frame >= 8 {
+                elapsed.push(ns);
+                kept += usize::from(renderer.core.kept_frame.is_some());
+                areas.push(LAST_AREA.get());
+                cuts.push(LAST_CUTS.get());
+            }
+            if check || frame == total + 7 {
+                renderer.render_target = Some(super::HeadlessRenderTarget {
+                    texture: texture.clone(),
+                    view: view.clone(),
+                });
+                let result = renderer.read_image()?;
+                let full = renderer.render_scene_to_image(&scene, extent)?;
+                assert!(result == full, "pixel mismatch in {style} frame {frame}");
+            }
+        }
+        assert_eq!(reused, changes.len() * (total + 7));
+        println!(
+            "replaced {style} reused {reused} final atlas {}",
+            atlas.memory_stats().total_bytes()
+        );
+        areas.sort_unstable();
+        cuts.sort_unstable();
+        println!(
+            "regions {style} {} updates {}",
+            cuts[total / 2],
+            changes.len()
+        );
+        elapsed.sort_unstable();
+        println!(
+            "motion {style} kept {kept}/{total} pixels {} median_us {:.2} p95_us {:.2} peak_atlas {}",
+            areas[total / 2],
+            elapsed[total / 2] as f64 / 1000.,
+            elapsed[(total * 95).div_ceil(100) - 1] as f64 / 1000.,
+            renderer.core.atlas.memory_stats().peak_bytes
+        );
         Ok(())
     }
 }
