@@ -66,6 +66,8 @@ impl WgpuRendererCore {
             1,
         );
         let regions = damage.separate_regions();
+        #[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+        LAST_AREA.set(damage.bounds.area());
         let changed = regions.iter().map(|region| region.area()).sum::<i64>() as f64;
         let mostly_changed =
             changed >= MOSTLY_CHANGED * f64::from(extent.width) * f64::from(extent.height);
@@ -583,6 +585,182 @@ mod tests {
         resize_surface(&mut renderer, 128, 96);
         let (partial, full) = partial_and_full(&mut renderer, &red)?;
         assert!(partial == full);
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+thread_local! { static LAST_AREA: std::cell::Cell<i64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+impl super::WgpuHeadlessRenderer {
+    pub fn exercise_motion(total: usize, style: &str) -> anyhow::Result<()> {
+        use gpui::{
+            AtlasKey, ContentMask, ImageId, MonochromeSprite, PlatformAtlas,
+            PlatformHeadlessRenderer, PolychromeSprite, Radians, RenderImageParams,
+            RenderSvgParams, ScaledPixels, TransformationMatrix, point, size,
+        };
+        use std::{borrow::Cow, time::Instant};
+        let mut renderer = Self::new()?;
+        let info = renderer.context.adapter.get_info();
+        println!("adapter {} {:?}", info.name, info.device_type);
+        let width = 1920;
+        let height = 1080;
+        let extent = size(DevicePixels(width), DevicePixels(height));
+        let texture = renderer
+            .core
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("grid-surface"),
+                size: wgpu::Extent3d {
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: renderer.core.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&Default::default());
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            )
+        };
+        let pixels: Vec<_> = (0..4096)
+            .flat_map(|i| [(i % 64 * 4) as u8, 122, (i / 64 * 4) as u8, 255])
+            .collect();
+        let size64 = size(DevicePixels(64), DevicePixels(64));
+        let image = renderer
+            .core
+            .atlas
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(404),
+                    frame_index: 0,
+                }),
+                &mut || Ok(Some((size64, Cow::Borrowed(pixels.as_slice())))),
+            )?
+            .unwrap();
+        let alpha: Vec<u8> = (0..4096)
+            .map(|p| if p % 64 < 12 || p / 64 < 20 { 255 } else { 56 })
+            .collect();
+        let icon = renderer
+            .core
+            .atlas
+            .get_or_insert_with(
+                AtlasKey::Svg(RenderSvgParams {
+                    path: "test/arrow".into(),
+                    size: size64,
+                }),
+                &mut || Ok(Some((size64, Cow::Borrowed(alpha.as_slice())))),
+            )?
+            .unwrap();
+        let mut scene = Scene::default();
+        let mut elapsed = Vec::new();
+        let mut areas = Vec::new();
+        let mut kept = 0;
+        let check = std::env::var_os("ALL_PIXELS").is_some();
+        let mask = ContentMask {
+            bounds: rect(0., 0., 1920., 1080.),
+        };
+        for frame in 0..(total + 8) {
+            scene.clear();
+            scene.insert_primitive(Quad {
+                bounds: mask.bounds,
+                content_mask: mask,
+                background: gpui::green().into(),
+                ..Default::default()
+            });
+            for i in 0..100 {
+                let x = 40.25 + (i % 10) as f32 * 184.;
+                let y = 25.125 + (i / 10) as f32 * 103.;
+                scene.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile: image,
+                    grayscale: false.into(),
+                    opacity: 0.91,
+                    bounds: rect(x, y, 152.5, 91.25),
+                    content_mask: mask,
+                    corner_radii: gpui::Corners::all(ScaledPixels(15.)),
+                });
+            }
+            let t = frame as f32 * 0.17;
+            let x = 924.25 + 15. * t.sin();
+            let y = 521.75 + 5.25 * t.cos();
+            let mut glyph = MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile: icon,
+                bounds: rect(-32., -32., 64., 64.),
+                content_mask: mask,
+                color: gpui::white(),
+                transformation: TransformationMatrix::unit()
+                    .translate(point(ScaledPixels(x), ScaledPixels(y))),
+            };
+            match style {
+                "rotate" => glyph.transformation = glyph.transformation.rotate(Radians(t)),
+                "slide" => {}
+                "clipped" => {
+                    glyph.transformation = glyph
+                        .transformation
+                        .rotate(Radians(t))
+                        .scale(size(-0.875, 1.375));
+                    glyph.content_mask.bounds = rect(916.5, 493.75, 520., 305.25);
+                }
+                "plain" => {
+                    glyph.transformation = TransformationMatrix::unit();
+                    glyph.bounds = rect(x - 32., y - 32., 64., 64.);
+                }
+                _ => unreachable!(),
+            }
+            scene.insert_primitive(glyph);
+            scene.finish();
+            let start = Instant::now();
+            renderer
+                .core
+                .render_changes(&scene, &texture, &view, wgpu::Color::BLACK)?;
+            renderer
+                .core
+                .resources
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let ns = start.elapsed().as_nanos();
+            if frame >= 8 {
+                elapsed.push(ns);
+                kept += usize::from(renderer.core.kept_frame.is_some());
+                areas.push(LAST_AREA.get());
+            }
+            if check || frame == total + 7 {
+                renderer.render_target = Some(super::HeadlessRenderTarget {
+                    texture: texture.clone(),
+                    view: view.clone(),
+                });
+                let result = renderer.read_image()?;
+                let full = renderer.render_scene_to_image(&scene, extent)?;
+                assert!(result == full, "pixel mismatch in {style} frame {frame}");
+            }
+        }
+        areas.sort_unstable();
+        elapsed.sort_unstable();
+        println!(
+            "motion {style} kept {kept}/{total} pixels {} median_us {:.2} p95_us {:.2} peak_atlas {}",
+            areas[total / 2],
+            elapsed[total / 2] as f64 / 1000.,
+            elapsed[(total * 95).div_ceil(100) - 1] as f64 / 1000.,
+            renderer.core.atlas.memory_stats().peak_bytes
+        );
         Ok(())
     }
 }
