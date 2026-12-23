@@ -1171,6 +1171,7 @@ impl LineLayout {
         text: &str,
         mut clusters: Vec<LineCluster>,
         row_starts: &[usize],
+        repeated_offsets: bool,
     ) -> (Self, SmallVec<[WrapBoundary; 1]>) {
         let row_of = |index: usize| row_starts.partition_point(|&start| start <= index);
         let mut row_start = 0;
@@ -1184,8 +1185,9 @@ impl LineLayout {
         let from_the_right = self.starts_from_the_right();
         let is_trailing =
             |row: usize, index: usize| text_ends.get(row).is_some_and(|&end| index >= end);
-        let line_clusters = line_clusters(self);
-        for cluster in &mut clusters {
+        let deduplicated = repeated_offsets.then(|| line_clusters(self));
+        for paint_ix in 0..clusters.len() {
+            let cluster = &clusters[paint_ix];
             let row = row_of(cluster.index);
             let direction = if is_trailing(row, cluster.index) {
                 if from_the_right {
@@ -1193,15 +1195,23 @@ impl LineLayout {
                 } else {
                     WritingDirection::LeftToRight
                 }
-            } else {
-                // The neighbors of a cluster can be in other rows.
-                cluster_writing_direction(&line_clusters, cluster.index)
+            } else if let Some(unique) = &deduplicated {
+                cluster_writing_direction(unique, cluster.index)
                     .unwrap_or(WritingDirection::LeftToRight)
+            } else {
+                direction_in_paint_order(
+                    self.runs[cluster.start.run_ix].glyphs.order,
+                    paint_ix,
+                    cluster.index,
+                    |ix| clusters.get(ix).map(|c| c.index),
+                )
             };
-            cluster.placement = Some((row, direction));
+            clusters[paint_ix].placement = Some((row, direction));
         }
         clusters.sort_by_key(|cluster| {
-            let row = row_of(cluster.index);
+            let row = cluster
+                .placement
+                .map_or_else(|| row_of(cluster.index), |(row, _)| row);
             match (is_trailing(row, cluster.index), from_the_right) {
                 (false, _) => (row, 1, 0),
                 (true, false) => (row, 2, cluster.index),
@@ -1214,7 +1224,10 @@ impl LineLayout {
         for (run_ix, run) in line.runs.iter_mut().enumerate() {
             run.glyphs.find_space(text);
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
-                if row_of(glyph.index) > boundaries.len() {
+                if row_starts
+                    .get(boundaries.len())
+                    .is_some_and(|&next| glyph.index >= next)
+                {
                     boundaries.push(WrapBoundary { run_ix, glyph_ix });
                 }
             }
@@ -2062,15 +2075,12 @@ fn snap_cluster_index(indices: &[usize], index: usize, len: usize) -> Option<usi
 
 fn cluster_writing_direction(clusters: &CaretClusters, index: usize) -> Option<WritingDirection> {
     let paint_ix = clusters.paint_index(index)?;
-    let paint_clusters = &clusters.paint;
-    let cluster = paint_clusters[paint_ix];
-    match cluster.run_order {
-        GlyphIndexOrder::Descending => Some(WritingDirection::RightToLeft),
-        GlyphIndexOrder::Ascending => Some(WritingDirection::LeftToRight),
-        GlyphIndexOrder::Constant | GlyphIndexOrder::Unordered => {
-            Some(direction_from_paint_neighbors(paint_clusters, paint_ix))
-        }
-    }
+    Some(direction_in_paint_order(
+        clusters.paint[paint_ix].run_order,
+        paint_ix,
+        index,
+        |ix| clusters.paint.get(ix).map(|c| c.index),
+    ))
 }
 
 /// Direction of a mixed or single-cluster run, taken from neighboring paint-order indices.
@@ -2080,29 +2090,34 @@ fn cluster_writing_direction(clusters: &CaretClusters, index: usize) -> Option<W
 /// only when the drop continues into a longer right-to-left stretch, as with European
 /// digits before Arabic letters. Otherwise the peak is the first painted cluster of a
 /// right-to-left run.
-fn direction_from_paint_neighbors(
-    paint_clusters: &[ShapedCluster],
+fn direction_in_paint_order(
+    order: GlyphIndexOrder,
     paint_ix: usize,
+    index: usize,
+    index_at: impl Fn(usize) -> Option<usize>,
 ) -> WritingDirection {
-    let index = paint_clusters[paint_ix].index;
+    match order {
+        GlyphIndexOrder::Descending => return WritingDirection::RightToLeft,
+        GlyphIndexOrder::Ascending => return WritingDirection::LeftToRight,
+        GlyphIndexOrder::Constant | GlyphIndexOrder::Unordered => {}
+    }
     let incoming_decreases = paint_ix
         .checked_sub(1)
-        .is_some_and(|previous| paint_clusters[previous].index > index);
+        .and_then(&index_at)
+        .is_some_and(|previous| previous > index);
     if incoming_decreases {
         return WritingDirection::RightToLeft;
     }
-    let Some(next) = paint_clusters.get(paint_ix + 1) else {
+    let Some(next) = index_at(paint_ix + 1) else {
         return WritingDirection::LeftToRight;
     };
-    if next.index >= index {
+    if next >= index {
         return WritingDirection::LeftToRight;
     }
     if paint_ix == 0 {
         return WritingDirection::RightToLeft;
     }
-    let decrease_continues = paint_clusters
-        .get(paint_ix + 2)
-        .is_some_and(|after_next| after_next.index < next.index);
+    let decrease_continues = index_at(paint_ix + 2).is_some_and(|after_next| after_next < next);
     if decrease_continues {
         WritingDirection::LeftToRight
     } else {
@@ -4181,7 +4196,12 @@ impl CachedLine {
         // Each row holds consecutive text, which a line with parts in both directions doesn't
         // paint side by side. Find the rows in the order of the text first.
         let clusters = line.clusters();
-        let text_order = line.with_clusters(clusters.iter().sorted_by_key(|cluster| cluster.index));
+        let mut logical = clusters.iter().collect_vec();
+        logical.sort_by_key(|cluster| cluster.index);
+        let repeated_offsets = logical
+            .windows(2)
+            .any(|pair| pair[0].index == pair[1].index);
+        let text_order = line.with_clusters(logical);
         let plan = self.plan.get_or_init(|| text_order.wrap_plan(text));
         let row_starts: SmallVec<[usize; 8]> = text_order
             .wrap(plan, width, max_lines)
@@ -4191,7 +4211,7 @@ impl CachedLine {
         if row_starts.is_empty() {
             return (line.clone(), SmallVec::new());
         }
-        let (line, boundaries) = line.in_rows(text, clusters, &row_starts);
+        let (line, boundaries) = line.in_rows(text, clusters, &row_starts, repeated_offsets);
         (Arc::new(line), boundaries)
     }
 }

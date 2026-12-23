@@ -1,4 +1,4 @@
-name: Check mixed row directions against the original code
+name: Check placement of mixed-direction clusters
 on:
   push:
     branches: [checks/row-directions]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [ubuntu-24.04]
+        host: [ubuntu-24.04, macos-26-intel]
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     env:
@@ -31,16 +31,29 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
           git rev-parse HEAD
-      - name: Check the baseline and a changed neighbor decision
+      - name: Check directions across duplicate indices, fonts and rows
         shell: bash
         run: |
-          file=crates/gpui/src/text_system/line_layout.rs
-          cargo test --locked -p gpui --lib -- row_directions_use_ --test-threads=1
-          sed -i 's/if decrease_continues {/if !decrease_continues {/' "$file"
-          if cargo test --locked -p gpui --lib -- row_directions_use_ --test-threads=1 > control.log 2>&1; then
-            tail -16 control.log
-            exit 1
-          fi
-          tail -32 control.log
-          grep -q 'row_directions_use_the_first_cluster_at_an_offset .* FAILED' control.log
-          git restore --worktree -- "$file"
+          opts=()
+          if [[ "$RUNNER_OS" == macOS ]]; then opts=(--features gpui_platform/runtime_shaders); fi
+          cargo test --locked -p gpui "${opts[@]}" --lib -- text_system::line_layout::tests cached_view --test-threads=1
+      - name: Check fresh widths and multilingual text
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          features=bench-support
+          if [[ "$RUNNER_OS" == macOS ]]; then features=bench-support,runtime_shaders; fi
+          cargo tree --locked -p gpui_platform -e normal,build,dev,features --features "$features" > "$RUNNER_TEMP/bench-tree"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/bench-tree"; then exit 1; fi
+          cargo bench --profile dev --locked -p gpui_platform --features "$features" --bench line_layout --no-run
+          python3 - "$features" <<'PY'
+          import subprocess,sys
+          subprocess.run(["cargo","bench","--profile","dev","--locked","-p","gpui_platform","--features",sys.argv[1],"--bench","line_layout","--","--test","LineLayout/(reflow_bidi|mixed_scripts)"],timeout=235,check=True)
+          PY
+      - name: Check the real text backend
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          features=test-support
+          if [[ "$RUNNER_OS" == macOS ]]; then features=test-support,runtime_shaders; fi
+          cargo test --locked -p gpui_platform --features "$features" --test text_system -- --test-threads=1
