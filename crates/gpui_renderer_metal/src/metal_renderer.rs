@@ -835,7 +835,9 @@ impl MetalRenderer {
         }
         let encoded =
             self.encode_scene_damaged(scene, texture, viewport_size, &command_buffer, damage);
-        if encoded.is_err() && has_offscreen {
+        if encoded.is_ok() {
+            self.effects.end_frame();
+        } else if has_offscreen {
             // Later frames may sample the offscreen textures without drawing them again.
             command_buffer.commit();
         }
