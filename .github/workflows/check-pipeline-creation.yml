@@ -1,0 +1,120 @@
+name: Measure Metal pipeline creation across first frame and later scene changes
+on:
+  push:
+    branches: [checks/metal-scene-pipelines]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            flags="--features gpui_renderer_metal/runtime_shaders"
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+
+      - name: Build both renderers with the same allocation counters
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer.rs
+          for v in A B; do
+            git restore --worktree -- "$src"
+            if [[ "$v" == A ]]; then git restore --source HEAD~2 --worktree -- "$src"; fi
+            cat startup/measure.rs >> "$src"
+            shasum -a 256 "$src" startup/src/main.rs startup/measure.rs
+            cargo build --manifest-path startup/Cargo.toml --locked --release $FLAGS
+            cp startup/target/release/renderer-startup "$RUNNER_TEMP/$v"
+          done
+          git restore --worktree -- "$src"
+      - name: Compare the first frame and a switch to an image and text scene
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import os,subprocess,re,math,statistics as st
+          root=Path(os.environ['RUNNER_TEMP'])
+          def measure(v,mode):
+              f=root/("pixels-"+v)
+              p=subprocess.run(['/usr/bin/time','-l',str(root/v),mode,str(f)],capture_output=True,timeout=140,text=True)
+              if p.returncode:print(p.stderr[-1500:]);p.check_returncode()
+              data=list(map(int,next(line for line in p.stdout.splitlines() if line.startswith("build ")).split()[1:]))
+              peak=int(re.search(r'(\d+)\s+maximum resident set size',p.stderr)[1])
+              data.extend([peak,data[1]+data[3]])
+              return data
+          def compare():
+              for suffix in ["",".next"]:
+                  x,y=((root/("pixels-"+v+suffix)).read_bytes() for v in "AB")
+                  assert x==y and len(x)==512*512*4
+          modes=['empty','panel','mixed','switch']
+          for m in modes:
+              for v in "ABBA":measure(v,m)
+              compare()
+          for m in modes:
+              trials=[]
+              for i in range(24):
+                  t={v:measure(v,m) for v in ('AB' if i%2==0 else 'BA')}
+                  trials.append(t)
+                  compare()
+              print('pixels',m,2*len(trials))
+              for idx,label in enumerate(['init_ns','first_ns','device_bytes','next_ns','warm_ns','peak','two_ns']):
+                  a,b=([t[v][idx] for t in trials] for v in 'AB')
+                  x,y=map(st.median,[a,b])
+                  print('compare',m,label,x,y,round((y/x-1)*100,2) if x else 'n/a','wins',sum(aa>bb for aa,bb in zip(a,b)),'p95',*(sorted(t)[math.ceil(len(t)*.95)-1] for t in (a,b)))
+          PY
+      - name: Show the lazy preparation test rejects eager creation
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer.rs
+          git restore --worktree -- "$src"
+          python3 - <<'PY'
+          from pathlib import Path
+          file=Path('crates/gpui_renderer_metal/src/metal_renderer.rs')
+          src=file.read_text()
+          key="        if !scene.quads.is_empty() {"
+          i=src.index(key,src.index("fn prepare(&self, scene: &Scene, clear: bool)"))
+          file.write_text(src[:i]+src[i:].replace(key,"        {",1))
+          PY
+          if cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib pipelines_are_prepared_only_for_the_scene_being_encoded > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'pipelines_are_prepared_only_for_the_scene_being_encoded ... FAILED' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$src"
+      - name: Run renderer tests and build for iOS simulator
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui_renderer_metal/src/metal_renderer.rs
+          git diff --exit-code
+          cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- --test-threads=1
+          rustup target add aarch64-apple-ios-sim
+          cargo check --locked -p gpui_renderer_metal --target aarch64-apple-ios-sim --features runtime_shaders
