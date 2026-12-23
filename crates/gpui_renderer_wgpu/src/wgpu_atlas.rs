@@ -2267,6 +2267,60 @@ mod tests {
     }
 
     #[test]
+    fn avatars_fit_after_the_first_thumbnail_page_is_evicted() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(
+            device.clone(),
+            queue.clone(),
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let insert = |id, side| {
+            let size = gpui::size(DevicePixels(side), DevicePixels(side));
+            atlas
+                .get_or_insert_with(key(id), &mut || {
+                    Ok(Some((
+                        size,
+                        Cow::Owned(deterministic_tile_bytes(id, size, 4)),
+                    )))
+                })?
+                .context("missing image")
+        };
+        for id in 0..161 {
+            insert(id, 112)?;
+        }
+        let last = insert(161, 112)?;
+        atlas.before_frame();
+        for id in 0..81 {
+            atlas.remove(&key(id));
+        }
+        assert_eq!(atlas.memory_stats().image_bytes, 1008 * 1008 * 4);
+        let avatar = insert(162, 48)?;
+        atlas.before_frame();
+        assert_ne!(avatar.texture_id, last.texture_id);
+        {
+            let state = atlas.state.borrow();
+            for (id, tile) in [(161, last), (162, avatar)] {
+                let page = state.backend.storage.get(tile.texture_id).unwrap();
+                let (width, pixels) = readback_full_texture(&device, &queue, &page.texture, 4)?;
+                assert_eq!(
+                    extract_region_bytes(&pixels, width, 4, tile.bounds),
+                    deterministic_tile_bytes(id, tile.bounds.size, 4)
+                );
+            }
+        }
+        atlas.remove_where(&mut |_| true);
+        assert_eq!(atlas.memory_stats().image_bytes, 0);
+        assert_eq!(atlas.memory_stats().live_textures, 0);
+        Ok(())
+    }
+
+    #[test]
     fn small_avatar_pages_keep_the_capacity_of_a_full_page() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
         for (side, first_page, full_page) in [(40, 125, 525), (48, 105, 441)] {
