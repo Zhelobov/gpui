@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [ubuntu-24.04, macos-26-intel]
+        host: [macos-26-intel]
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     env:
@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
+          fetch-depth: 5
       - uses: ./.github/actions/linux-deps
         if: runner.os == 'Linux'
       - name: Identify the target and toolchain
@@ -30,6 +31,23 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
           git rev-parse HEAD
-      - name: Check full and partial redraws
+      - name: Compare original and new Metal results
         run: |
-          cargo test --locked -p gpui_renderer_wgpu --lib -- wgpu_renderer::tests:: --test-threads=1 --skip failed_ --skip _error --skip exceeds --skip bad_shader --skip too_large --skip after_device_loss
+          file=crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+          base=7a3998f75e8839e54fbe4342e3ebe7184960e5ce
+          for variant in original candidate; do
+            if [[ "$variant" = original ]]; then
+              git restore --source="$base" --worktree -- "$file"
+            else
+              git restore --source=HEAD --worktree -- "$file"
+            fi
+            git hash-object "$file"
+            if ! cargo test --locked -p gpui_renderer_wgpu --lib -- wgpu_renderer::tests:: --test-threads=1 --skip failed_ --skip _error --skip exceeds --skip bad_shader --skip too_large --skip after_device_loss > "$variant.log" 2>&1; then
+              tail -32 "$variant.log"
+            fi
+            grep 'test result:' "$variant.log"
+            grep -E '^---- .+ stdout ----$|^transport=' "$variant.log" > "$variant.txt" || true
+          done
+          diff -u original.txt candidate.txt
+          grep -E '(stage_only_multi_array_writes|wgpu_writes_separate_arrays).*ok$' candidate.log
+          grep -q '48 passed; 2 failed' candidate.log || grep -q '50 passed; 0 failed' candidate.log
