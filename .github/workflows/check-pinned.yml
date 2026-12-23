@@ -1,0 +1,52 @@
+name: Measure the cost of keeping painted image tiles after their sources are dropped
+on:
+  push:
+    branches: [checks/measure-pinned-images]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Check the real image page and measure updates on stock GPUI
+        run: |
+          set -euo pipefail
+          cargo bench --locked -p gpui_platform --features bench-support --bench atlas_cleanup --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/compile"
+          bin=$(jq -r 'select(.target.name=="atlas_cleanup" and .executable!=null)|.executable' "$RUNNER_TEMP/compile")
+          timeout -k 5s 160s "$bin" --test 'atlas_pinned_updates'
+          timeout -k 5s 160s "$bin" --bench --quick --noplot 'atlas_pinned_updates'
+          for i in 1 2 3; do
+            /usr/bin/time -f %M timeout -k 5s 160s "$bin" --bench --noplot --warm-up-time 0.3 --measurement-time 1.1 --sample-size 24 --nresamples 5000 'atlas_pinned_updates'
+          done
