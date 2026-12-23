@@ -831,6 +831,52 @@ mod tests {
     }
 
     #[test]
+    fn grid_refresh_preserves_the_far_corner_and_matches_a_full_draw() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        let opaque = gpui::WindowBackgroundAppearance::Opaque;
+        renderer.try_resize(device_size(640, 480))?;
+        let background = || solid_quad(0., 0., 640., 480., gpui::green());
+        let mark = || solid_quad(560., 400., 48., 48., gpui::red());
+        let empty = scene(&[background().into()]);
+        renderer.render_changes(&empty, CLEAR_COLOR, 1)?;
+        renderer.render_region(
+            &scene(&[background().into(), mark().into()]),
+            CLEAR_COLOR,
+            None,
+        )?;
+        for page in 0..2 {
+            let mut cells = vec![gpui::Primitive::from(background())];
+            for i in 0..100 {
+                let key = image_key(page * 100 + i);
+                let tile =
+                    insert_image(&renderer, &key, [i as u8, 0, (255 - page * 100) as u8, 255])?;
+                let bounds = scaled_bounds((i % 10 * 16) as f32, (i / 10 * 16) as f32, 16., 16.);
+                cells.push(gpui::Primitive::from(gpui::PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 1.,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::default(),
+                }));
+            }
+            renderer.render_changes(&scene(&cells), CLEAR_COLOR, 1)?;
+            let partial = renderer.read_render_target(opaque)?;
+            cells.push(mark().into());
+            renderer.render_region(&scene(&cells), CLEAR_COLOR, None)?;
+            let expected = renderer.read_render_target(opaque)?;
+            assert!(
+                partial == expected,
+                "partial redraw lost the marker or changed pixels in the grid"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sprites_are_redrawn_when_their_atlas_tile_is_replaced() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
         renderer.try_resize(device_size(64, 64))?;
