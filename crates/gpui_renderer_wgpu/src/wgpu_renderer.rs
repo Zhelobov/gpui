@@ -8371,3 +8371,19 @@ fn clamp_wgpu_scissor(
         Some((left as u32, top as u32, width as u32, height as u32))
     }
 }
+
+#[cfg(all(not(target_family = "wasm"), feature = "bench-support"))]
+impl WgpuHeadlessRenderer {
+    pub fn last_pixels_for_comparison(&mut self) -> anyhow::Result<gpui::BgraImage> {
+        self.read_image()
+    }
+
+    pub fn local_wait(&self) -> anyhow::Result<()> {
+        self.context.device.poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(())
+    }
+
+    pub fn local_texture_path(&self) -> bool {
+        self.core.uses_texture_instance_data
+    }
+}
