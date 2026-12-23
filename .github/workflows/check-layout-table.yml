@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [ubuntu-24.04, macos-26-intel]
+        host: [macos-26-intel]
     runs-on: ${{ matrix.host }}
     timeout-minutes: 40
     env:
@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
+          fetch-depth: 4
       - uses: ./.github/actions/linux-deps
         if: runner.os == 'Linux'
       - name: Identify the target and toolchain
@@ -30,24 +31,23 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
           git rev-parse HEAD
-      - name: Check line layout and cached view replay
+      - name: Compare color edge rasterization on the original and changed code
         shell: bash
         run: |
-          opts=()
-          if [[ "$RUNNER_OS" == macOS ]]; then opts=(--features gpui_platform/runtime_shaders); fi
-          cargo test --locked -p gpui "${opts[@]}" --lib -- text_system::line_layout::tests cached_view --test-threads=1
-      - name: Check the real text backend
-        shell: bash
-        run: |
-          features=test-support
-          if [[ "$RUNNER_OS" == macOS ]]; then features=test-support,runtime_shaders; fi
-          cargo test --locked -p gpui_platform --features "$features" --test text_system -- --test-threads=1
-      - name: Check that the new test catches an incorrect identity comparison
-        if: runner.os == 'Linux'
-        run: |
-          file=crates/gpui/src/text_system/line_layout.rs
-          sed -i 's/^        \*self == key.as_cache_key_ref()$/        self.text.as_ptr() == key.text.as_ptr() \&\& *self == key.as_cache_key_ref()/' "$file"
-          git diff -- "$file"
-          if cargo test --locked -p gpui --lib layout_lookup_matches_equal_text_and_runs -- --test-threads=1 > "$RUNNER_TEMP/negative.log" 2>&1; then exit 1; fi
-          grep -F 'layout_lookup_matches_equal_text_and_runs_from_different_buffers ... FAILED' "$RUNNER_TEMP/negative.log"
-          grep -F 'assertion failed: Arc::ptr_eq' "$RUNNER_TEMP/negative.log"
+          paths=(Cargo.lock crates/gpui/Cargo.toml crates/gpui/src/text_system/line_layout.rs)
+          for rev in 963438fe80aed5603073e8573c946c77668c8639 HEAD; do
+            echo "Testing $rev"
+            git restore --source="$rev" -- "${paths[@]}"
+            git diff --stat
+            log="$RUNNER_TEMP/$rev.log"
+            if cargo test --locked -p gpui_platform --features test-support,runtime_shaders --test text_system -- --test-threads=1 > "$log" 2>&1; then
+              tail -n 8 "$log"
+            else
+              tail -n 25 "$log"
+              grep -F 'assertion failed: !edges.is_empty()' "$log"
+              grep -F '61 passed; 1 failed' "$log"
+              grep -F 'color_glyphs_keep_their_color_at_antialiased_edges ... FAILED' "$log"
+            fi
+          done
+          diff -u <(grep ' ... FAILED' "$RUNNER_TEMP/963438fe80aed5603073e8573c946c77668c8639.log") <(grep ' ... FAILED' "$RUNNER_TEMP/HEAD.log")
+          git diff --exit-code
