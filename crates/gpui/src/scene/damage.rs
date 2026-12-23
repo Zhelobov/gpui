@@ -1011,6 +1011,49 @@ mod tests {
     }
 
     #[test]
+    fn coverage_for_random_changes() {
+        let mut seed = 0x37a9c5d1_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 10) as i32
+        };
+        let mut sparse = 0;
+        for i in 0..65536 {
+            let count = 1 + next() % 48;
+            let mut changed = Damage::default();
+            let mut inputs = Vec::new();
+            for j in 0..count {
+                let x = next() % 1600;
+                let y = next() % 900;
+                let w = 1 + next() % 180;
+                let h = 1 + next() % 112;
+                let r = match i % 5 {
+                    0 => region(x, y, x + w, y + h),
+                    1 => region(x, 90, x + w, 180),
+                    2 => region(60, y, 128, y + h),
+                    3 => region(x, (j % 2) * 800, x + w, (j % 2) * 800 + 48),
+                    _ => region((j % 2) * 1100, y, (j % 2) * 1100 + 84, y + h),
+                };
+                inputs.push(r);
+                changed.add(r);
+            }
+            let separate = changed.separate_regions();
+            assert!(separate.len() <= MAX_DAMAGE_REGIONS);
+            for (j, a) in separate.iter().enumerate() {
+                assert!(separate[..j].iter().all(|b| b.intersect(*a).is_empty()));
+            }
+            for piece in inputs {
+                assert!(separate.iter().any(|&r| r.intersect(piece) == piece));
+                if let Some(parts) = changed.sparse_regions() {
+                    assert!(parts.iter().any(|&r| r.intersect(piece) == piece));
+                }
+            }
+            sparse += usize::from(changed.sparse_regions().is_some());
+        }
+        println!("verified 65536 patterns, sparse in {sparse}");
+    }
+
+    #[test]
     fn dense_and_fragmented_changes_use_one_bounding_rectangle() {
         let mut damage = FrameDamage::default();
         advance(&mut damage, &[], TARGET, 1);
