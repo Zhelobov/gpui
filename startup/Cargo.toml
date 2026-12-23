@@ -1,0 +1,11 @@
+[package]
+name = "renderer-startup"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+gpui = { path = "../crates/gpui", features = ["bench-support"] }
+gpui_renderer_metal = { path = "../crates/gpui_renderer_metal", features = ["bench-support"] }
+objc2 = "0.6"
