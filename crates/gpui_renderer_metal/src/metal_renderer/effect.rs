@@ -56,6 +56,7 @@ pub(super) struct Effects {
     frame: u64,
     /// Advances once per [`Effects::run`].
     run: u64,
+    recent_scene_runs: [u64; 2],
     /// Everything the current run binds, for command buffers that don't retain their resources. `None` when the
     /// command buffers are known to retain them.
     used: Option<Vec<Box<dyn Any>>>,
@@ -340,6 +341,14 @@ impl Effects {
     /// Starts a frame of a scene, dropping temporary textures that the last frames didn't use.
     pub(super) fn begin_frame(&mut self) {
         self.begin_frame_keeping(IDLE_FRAMES);
+    }
+
+    pub(super) fn end_frame(&mut self) {
+        self.pool.retain(|entry| {
+            !matches!(entry.key, PoolKey::Snapshot(..))
+                || entry.last_run > self.recent_scene_runs[0]
+        });
+        self.recent_scene_runs = [self.recent_scene_runs[1], self.run];
     }
 
     fn begin_frame_keeping(&mut self, idle: u64) {
@@ -1726,6 +1735,50 @@ mod tests {
             encoder.encode(&effect, &frame, commands)
         })?;
         assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_copies_survive_one_idle_scene_including_offscreen_passes() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut picture = background();
+        picture.insert_primitive(effect_primitive(test_effects::inversion(AREA, SIZE)));
+        picture.finish();
+        let mut plain = background();
+        plain.finish();
+        let extent = |side| size(DevicePixels(side), DevicePixels(side));
+        let snapshots = |renderer: &MetalRenderer| {
+            renderer
+                .effects
+                .pool
+                .iter()
+                .filter(|texture| matches!(texture.key, PoolKey::Snapshot(..)))
+                .count()
+        };
+        let expected = renderer.render_scene_to_image(&picture, extent(64))?;
+        assert_eq!(snapshots(&renderer), 1);
+        let target = renderer.new_scene_texture(extent(64))?;
+        renderer.encode_offscreen(&picture, &target)?;
+        renderer.render_scene_to_image(&plain, extent(80))?;
+        assert_eq!(snapshots(&renderer), 1);
+        let mut larger = background();
+        larger.insert_primitive(effect_primitive(test_effects::inversion(AREA, [80, 80])));
+        larger.finish();
+        renderer.encode_offscreen(&picture, &target)?;
+        renderer.render_scene_to_image(&larger, extent(80))?;
+        assert_eq!(snapshots(&renderer), 2);
+        let single = renderer.render_scene_to_image(&picture, extent(64))?;
+        assert!(single == expected);
+        assert_eq!(snapshots(&renderer), 2);
+        let without = renderer.render_scene_to_image(&plain, extent(64))?;
+        assert!(without != expected);
+        assert_eq!(snapshots(&renderer), 1);
+        let again = renderer.render_scene_to_image(&picture, extent(64))?;
+        assert!(again == expected);
+        renderer.render_scene_to_image(&plain, extent(64))?;
+        assert_eq!(snapshots(&renderer), 1);
+        renderer.render_scene_to_image(&plain, extent(64))?;
+        assert_eq!(snapshots(&renderer), 0);
         Ok(())
     }
 
