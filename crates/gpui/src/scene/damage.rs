@@ -402,6 +402,7 @@ fn key(seed: u64, primitive: &impl Hash) -> u64 {
 /// Covers every primitive that was added, removed or moved in the drawing order.
 ///
 /// Outside these regions, both frames paint the same primitives in the same order.
+#[inline(never)]
 fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut(DamageRegion)) {
     let same = |(before, after): &(&Painted, &Painted)| before.key == after.key;
     let prefix = before.iter().zip(after).take_while(same).count();
@@ -428,6 +429,16 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
         return;
     }
 
+    let mut slots = [0; MAX_DAMAGE_REGIONS / 2];
+    if let Some(changes) = isolated_replacements(before, after, &mut slots) {
+        for frame in [before, after] {
+            for &index in changes {
+                add(frame[index].region);
+            }
+        }
+        return;
+    }
+
     let mut pairs = matches(before, after);
     let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
         pairs.as_slice()
@@ -436,6 +447,32 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
     };
     emit_gaps(before, kept.iter().map(|pair| pair.0), &mut add);
     emit_gaps(after, kept.iter().map(|pair| pair.1), &mut add);
+}
+
+fn isolated_replacements<'a>(
+    before: &[Painted],
+    after: &[Painted],
+    slots: &'a mut [usize],
+) -> Option<&'a [usize]> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut count = 0;
+    for (index, (old, new)) in before.iter().zip(after).enumerate() {
+        if old.key != new.key {
+            *slots.get_mut(count)? = index;
+            count += 1;
+        }
+    }
+    let changes = &slots[..count];
+    for &index in changes {
+        if before.iter().any(|old| old.key == after[index].key)
+            || after.iter().any(|new| new.key == before[index].key)
+        {
+            return None;
+        }
+    }
+    Some(changes)
 }
 
 fn emit_gaps(
@@ -875,6 +912,31 @@ mod tests {
                 .bounds,
             region(19, 9, 53, 21)
         );
+    }
+
+    #[test]
+    fn isolated_edits_leave_repeated_neighbors_in_paint_order() {
+        let painted = |key| Painted {
+            key,
+            region: region(key as i32, 0, key as i32 + 1, 1),
+        };
+        let before = [1, 7, 7, 2, 7, 7, 3].map(painted);
+        let mut after = [4, 7, 7, 5, 7, 7, 6].map(painted);
+        let mut slots = [0; MAX_DAMAGE_REGIONS / 2];
+        assert_eq!(
+            isolated_replacements(&before, &after, &mut slots),
+            Some([0, 3, 6].as_slice())
+        );
+        assert!(isolated_replacements(&before, &after, &mut slots[..2]).is_none());
+        let mut changed = Vec::new();
+        changed_primitives(&before, &after, |area| changed.push(area.left));
+        assert_eq!(changed, [1, 2, 3, 4, 5, 6]);
+        after[0] = painted(7);
+        assert!(isolated_replacements(&before, &after, &mut slots).is_none());
+        assert!(isolated_replacements(&after, &before, &mut slots).is_none());
+        after[0] = before[6];
+        assert!(isolated_replacements(&before, &after, &mut slots).is_none());
+        assert!(isolated_replacements(&before, &after[1..], &mut slots).is_none());
     }
 
     #[test]
