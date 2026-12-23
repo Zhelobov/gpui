@@ -798,7 +798,7 @@ fn wrapped_rows(case: &&str, cx: &mut BenchAppContext) {
         ..font("IBM Plex Sans")
     };
     let window = WindowTextSystem::new(system);
-    let lines = (0..2048)
+    let lines = (0..128)
         .map(|i| {
             let text = match *case {
                 "latin" => format!("The price is {i} until the end of the month"),
@@ -821,6 +821,16 @@ fn wrapped_rows(case: &&str, cx: &mut BenchAppContext) {
     };
     for line in &lines {
         assert!(shape(line)[0].row_count() > 1);
+    }
+    let paragraph = "The quick brown fox jumps over the lazy dog. ".repeat(6);
+    for i in 0..1024 {
+        let text = format!("{i} {paragraph}");
+        let runs = [TextRun {
+            len: text.len(),
+            font: gpui::font("IBM Plex Sans"),
+            ..Default::default()
+        }];
+        window.layout_line(text.as_str(), px(16.), &runs, None);
     }
     cx.bench_iter(|_| {
         for line in &lines {

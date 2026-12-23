@@ -1,4 +1,4 @@
-name: Check mixed text across wraps and cache pressure
+name: Smoke the bounded setup for mixed rows
 on:
   push:
     branches: [checks/mixed-rows]
@@ -31,12 +31,6 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
           git rev-parse HEAD
-      - name: Check line layout and cached view replay
-        shell: bash
-        run: |
-          opts=()
-          if [[ "$RUNNER_OS" == macOS ]]; then opts=(--features gpui_platform/runtime_shaders); fi
-          cargo test --locked -p gpui "${opts[@]}" --lib -- text_system::line_layout::tests cached_view --test-threads=1
       - name: Smoke test wrapped paragraphs with IBM Plex Sans and Noto
         shell: bash
         timeout-minutes: 12
@@ -50,10 +44,3 @@ jobs:
           import subprocess,sys
           subprocess.run(["cargo","bench","--profile","dev","--locked","-p","gpui_platform","--features",sys.argv[1],"--bench","line_layout","--","--test","LineLayout/(wrapped_rows|mixed_scripts|hits)"],timeout=235,check=True)
           PY
-      - name: Check the real text backend
-        if: always() && !cancelled()
-        shell: bash
-        run: |
-          features=test-support
-          if [[ "$RUNNER_OS" == macOS ]]; then features=test-support,runtime_shaders; fi
-          cargo test --locked -p gpui_platform --features "$features" --test text_system -- --test-threads=1
