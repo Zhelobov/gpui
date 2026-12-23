@@ -3275,6 +3275,15 @@ impl Occluder {
         } else {
             (0., reach)
         };
+        match Self::interior(quad_index, quad, inset_x, inset_y) {
+            None if reach > 0. => Self::interior(quad_index, quad, inset_y, inset_x),
+            interior => interior,
+        }
+    }
+
+    fn interior(quad_index: usize, quad: &Quad, inset_x: f32, inset_y: f32) -> Option<Self> {
+        let bounds = quad.bounds;
+        let border = quad.border_widths;
         let mask = quad.content_mask.bounds;
         let left = (bounds.left().0 + inset_x.max(border.left.0)).max(mask.left().0) + 1.;
         let top = (bounds.top().0 + inset_y.max(border.top.0)).max(mask.top().0) + 1.;
@@ -4255,6 +4264,44 @@ mod tests {
         assert_eq!(scene.culled_primitives(), 1);
         assert_eq!(scene.quads.len(), 3);
         assert!(scene.quads.iter().any(|quad| quad.bounds == patch.bounds));
+    }
+
+    #[test]
+    fn clipped_panels_keep_their_edges_and_hide_only_the_solid_strip() {
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            for portrait in [false, true] {
+                let rect = |x, y, w, h, alpha| {
+                    if portrait {
+                        test_quad(y, x, h, w, alpha)
+                    } else {
+                        test_quad(x, y, w, h, alpha)
+                    }
+                };
+                let mut panel = rect(0.25, 0.25, 480., 320., 1.);
+                panel.corner_radii = Corners::all(ScaledPixels(64.));
+                panel.corner_curve = curve;
+                panel.content_mask.bounds = rect(0.25, 0.25, 100., 320., 1.).bounds;
+                panel.border_widths = Edges::all(ScaledPixels(8.));
+                let visible = [
+                    rect(10., 10., 12., 12., 0.5),
+                    rect(12., 290., 12., 12., 0.5),
+                    rect(7., 160., 8., 10., 0.5),
+                    rect(90., 130., 10., 10., 0.5),
+                    rect(120., 150., 10., 10., 0.5),
+                ];
+                let mut scene = Scene::default();
+                for quad in visible {
+                    scene.insert_primitive(quad);
+                }
+                scene.insert_primitive(rect(16., 110., 78., 90., 0.5));
+                scene.insert_primitive(panel);
+                scene.finish();
+                assert_eq!(scene.culled_primitives(), 1);
+                for quad in visible {
+                    assert!(scene.quads.iter().any(|q| q.bounds == quad.bounds));
+                }
+            }
+        }
     }
 
     #[test]
