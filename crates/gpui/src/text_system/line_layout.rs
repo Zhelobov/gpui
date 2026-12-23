@@ -1250,6 +1250,20 @@ impl LineLayout {
         if !self.is_byte_ordered() {
             return self.indexed_wrap_plan(text);
         }
+        Self::ordered_wrap_plan(
+            text,
+            self.runs.iter().map(|run| run.glyphs.len()).sum(),
+            self.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
+        )
+    }
+
+    fn ordered_wrap_plan(
+        text: &str,
+        count: usize,
+        indices: impl Iterator<Item = usize>,
+    ) -> WrapPlan {
         fn at(
             indices: &mut std::iter::Peekable<impl Iterator<Item = usize>>,
             index: usize,
@@ -1264,7 +1278,9 @@ impl LineLayout {
         let mut cluster = 0;
         let mut segment = 0;
         let mut previous_segment = None;
-        self.build_wrap_plan(
+        Self::build_wrap_plan(
+            count,
+            indices,
             |index| {
                 if ascii || at(&mut graphemes, index) {
                     cluster = index;
@@ -1304,7 +1320,11 @@ impl LineLayout {
             .collect();
         let mut current_segment: Option<Range<usize>> = None;
         let rtl = self.is_rtl();
-        self.build_wrap_plan(
+        Self::build_wrap_plan(
+            self.runs.iter().map(|run| run.glyphs.len()).sum(),
+            self.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
             |index| cluster_starts[index],
             |index| {
                 if rtl {
@@ -1336,11 +1356,11 @@ impl LineLayout {
     }
 
     fn build_wrap_plan(
-        &self,
+        glyph_count: usize,
+        indices: impl Iterator<Item = usize>,
         mut cluster_start: impl FnMut(usize) -> usize,
         mut preferred: impl FnMut(usize) -> bool,
     ) -> WrapPlan {
-        let glyph_count: usize = self.runs.iter().map(|run| run.glyphs.len()).sum();
         let word_count = glyph_count.div_ceil(64);
         let inline = glyph_count <= 64;
         let mut inline_preferred = 0u64;
@@ -1359,8 +1379,8 @@ impl LineLayout {
         };
 
         let mut previous = None;
-        for (glyph_ix, glyph) in self.runs.iter().flat_map(|run| &run.glyphs).enumerate() {
-            let index = cluster_start(glyph.index);
+        for (glyph_ix, offset) in indices.enumerate() {
+            let index = cluster_start(offset);
             if previous.replace(index) == Some(index) {
                 if !has_continuation {
                     if !inline {
@@ -4047,6 +4067,44 @@ impl WrapPlan {
         }
     }
 
+    fn row_starts(
+        &self,
+        clusters: &[&LineCluster],
+        width: Pixels,
+        max_lines: Option<usize>,
+    ) -> SmallVec<[usize; 8]> {
+        use super::line_wrapper::WrapState;
+
+        let mut starts = SmallVec::new();
+        let bitsets = self.bitsets();
+        let (preferred, continuation) = bitsets.slices();
+        let mut wrapping = WrapState::new(0);
+        let mut x = Pixels::ZERO;
+        let mut i = 0;
+        while i < clusters.len() {
+            let item = (i, x);
+            if preferred[i / 64] & (1 << (i % 64)) != 0 {
+                wrapping.prefer(item);
+            }
+            loop {
+                x += clusters[i].advance;
+                i += 1;
+                if i == clusters.len()
+                    || continuation.is_none_or(|bits| bits[i / 64] & (1 << (i % 64)) == 0)
+                {
+                    break;
+                }
+            }
+            while let Some((at, _)) = wrapping.next_break(item, x, width) {
+                starts.push(clusters[at].index);
+                if max_lines == Some(starts.len() + 1) {
+                    return starts;
+                }
+            }
+        }
+        starts
+    }
+
     #[inline]
     const fn highest_bit(bits: u64) -> usize {
         63 - bits.leading_zeros() as usize
@@ -4201,13 +4259,14 @@ impl CachedLine {
         let repeated_offsets = logical
             .windows(2)
             .any(|pair| pair[0].index == pair[1].index);
-        let text_order = line.with_clusters(logical);
-        let plan = self.plan.get_or_init(|| text_order.wrap_plan(text));
-        let row_starts: SmallVec<[usize; 8]> = text_order
-            .wrap(plan, width, max_lines)
-            .into_iter()
-            .map(|at| text_order.glyph(at).index)
-            .collect();
+        let plan = self.plan.get_or_init(|| {
+            LineLayout::ordered_wrap_plan(
+                text,
+                logical.len(),
+                logical.iter().map(|cluster| cluster.index),
+            )
+        });
+        let row_starts = plan.row_starts(&logical, width, max_lines);
         if row_starts.is_empty() {
             return (line.clone(), SmallVec::new());
         }
@@ -6336,6 +6395,32 @@ mod tests {
                 [0, 2, 4, 10, 9, 8, 7, 6, 5]
             );
         }
+    }
+
+    #[test]
+    fn mixed_wrap_plan_counts_one_position_per_cluster() {
+        let text = "a".repeat(32);
+        let mut layout = make_layout(
+            std::iter::once(0)
+                .chain((1..32).rev())
+                .enumerate()
+                .flat_map(|(i, index)| {
+                    let x = i as f32 * 10.;
+                    [glyph_at(x, index), glyph_at(x + 2., index)]
+                })
+                .collect(),
+        );
+        layout.width = px(320.);
+        layout.len = text.len();
+        let line = CachedLine {
+            layout: Arc::new(layout),
+            plan: Default::default(),
+        };
+        let narrow = line.wrapped_layout(&text, Some(px(40.)), Some(3));
+        assert_eq!(narrow.source_breaks().collect_vec(), [4, 8]);
+        let wide = line.wrapped_layout(&text, Some(px(80.)), None);
+        assert_eq!(wide.source_breaks().collect_vec(), [8, 16, 24]);
+        assert_eq!(line.plan.get().unwrap().heap_bytes(), 0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-name: Check placement of mixed-direction clusters
+name: Verify row breaks and placement in mixed-direction lines
 on:
   push:
     branches: [checks/row-directions]
@@ -31,7 +31,7 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
           git rev-parse HEAD
-      - name: Check directions across duplicate indices, fonts and rows
+      - name: Check compact wrap plans, duplicate indices and mixed rows
         shell: bash
         run: |
           opts=()
