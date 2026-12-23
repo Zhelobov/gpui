@@ -1,0 +1,60 @@
+name: Compare stock scenes before and after culling behind clipped panels
+on:
+  push:
+    branches: [checks/verify-clipped-scenes]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the renderer and driver
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+      - name: Compare stock GPUI scenes including fractional scale and moving layers
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          bash crates/gpui_visual_tests/fonts/fetch-cjk-font.sh
+          src=crates/gpui/src/scene.rs
+          for v in A B; do
+            git restore --worktree -- "$src"
+            if [[ "$v" == A ]]; then git restore --source HEAD~2 --worktree -- "$src"; fi
+            cargo run --release --locked -p gpui_visual_tests --features test-support --bin render_scenes -- --out "$RUNNER_TEMP/visual$v" --scene nested_clip_opacity --scene kitchen_sink --scene sprites --scene content_masks --scene opacity_blend --scene image_fit
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, filecmp
+          a,b=(Path(os.environ['RUNNER_TEMP'])/('visual'+v) for v in 'AB')
+          names=sorted(p.name for p in a.glob('*.png'))
+          assert len(names)>=12 and names==sorted(p.name for p in b.glob('*.png'))
+          changed=[p for p in names if not filecmp.cmp(a/p,b/p,shallow=False)]
+          print('catalog',len(names),'files',len(changed),'changes',changed)
+          print(names)
+          assert not changed
+          PY
