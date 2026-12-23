@@ -1,0 +1,94 @@
+name: Recheck sharing on top of Metal partial-frame uploads
+on:
+  push:
+    branches: [checks/recheck-metal-pipelines]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            if ! xcodebuild -downloadComponent MetalToolchain || ! xcrun metal --version; then
+              flags="--features gpui_renderer_metal/runtime_shaders"
+            fi
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+      - name: Build both versions with the same driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=(crates/gpui_renderer_metal/src/metal_renderer.rs crates/gpui_renderer_metal/src/metal_renderer/custom.rs)
+          git restore --source=7d64943122b588dfbc1cf100ce09773424495df4 --worktree -- "${paths[@]}"
+          for v in A B; do
+            if [[ "$v" == B ]]; then git restore --worktree -- "${paths[@]}"; fi
+            shasum -a 256 "${paths[@]}" startup/src/main.rs
+            cargo build --manifest-path startup/Cargo.toml --release --locked $FLAGS
+            cp startup/target/release/renderer-startup "$RUNNER_TEMP/$v"
+          done
+          git diff --exit-code
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1; fi
+      - name: Smoke, quick run and alternating first-frame comparisons
+        run: |
+          python3 - <<'PY'
+          import math,os,re,statistics as st,subprocess
+          def measure(v,n):
+              executable=os.path.join(os.environ['RUNNER_TEMP'],v)
+              r=subprocess.run(['/usr/bin/time','-l',executable,str(n)],text=True,capture_output=True,timeout=170,check=True)
+              rows=[list(map(int,l.split()[1:])) for l in r.stdout.splitlines() if l.startswith('sample ')]
+              assert len(rows)==n+1
+              peak=int(re.search(r'(\d+)\s+maximum resident set size',r.stderr)[1])
+              stats=[x/1000 for x in rows[0][1:]]
+              for col in zip(*(row[1:] for row in rows[1:])):
+                  stats.extend([st.median(col)/1000,sorted(col)[math.ceil(.95*n)-1]/1000])
+              stats.append(peak/2**20)
+              print(v,n,*(round(x,3) for x in stats),flush=True)
+              return stats
+          for n in [2,6]:
+              for v in 'AB':
+                  measure(v,n)
+          data={'A':[],'B':[]}
+          for i in range(10):
+              print('pair',i+1,flush=True)
+              for v in ('AB' if i%2==0 else 'BA'):
+                  data[v].append(measure(v,48))
+          for k,a,b in zip(['first init','first total','init','init p95','total','total p95','peak RSS'],zip(*data['A']),zip(*data['B'])):
+              x,y=map(st.median,[a,b])
+              print(k,round(x,3),round(y,3),round((y/x-1)*100,2),'wins',sum(aa>bb for aa,bb in zip(a,b)))
+          PY
+      - name: Run Metal tests and inspect the iOS build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- --test-threads=1
+          rustup target add aarch64-apple-ios-sim
+          cargo check -p gpui_renderer_metal --target aarch64-apple-ios-sim --locked --features runtime_shaders
