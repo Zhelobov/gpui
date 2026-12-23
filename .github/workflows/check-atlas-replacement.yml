@@ -1,0 +1,72 @@
+name: Measure atlas damage when replacing dedicated textures in a busy grid
+on:
+  push:
+    branches: [checks/profile-replaced-pages]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Build original release and validate the readback driver
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/atlas.rs
+          for v in A; do
+            if [[ "$v" == B ]]; then git restore --worktree -- "$src"; fi
+            sha256sum "$src" crates/gpui_renderer_wgpu/benches/atlas_churn.rs
+            cargo bench --locked -p gpui_renderer_wgpu --features bench-support --bench atlas_churn --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/compile"
+            bin=$(jq -r 'select(.target.name=="atlas_churn" and .executable!=null)|.executable' "$RUNNER_TEMP/compile")
+            cp "$bin" "$RUNNER_TEMP/$v"
+          done
+          git diff --exit-code
+      - name: Smoke and quick comparisons
+        run: |
+          set -euo pipefail
+          for n in 2 6; do
+            for v in A; do
+              for count in one line forty limit beyond; do
+                timeout -k 5s 170s "$RUNNER_TEMP/$v" --sprite-motion "$n" "$count"
+              done
+            done
+          done
+      - name: Compare all 40 frames in every scene against full redraw
+        run: |
+          set -euo pipefail
+          for v in A; do
+            for style in one line forty limit beyond; do
+              ALL_PIXELS=1 timeout -k 5s 170s "$RUNNER_TEMP/$v" --sprite-motion 32 "$style"
+            done
+          done
