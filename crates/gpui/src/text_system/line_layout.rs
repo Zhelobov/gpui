@@ -5285,6 +5285,63 @@ mod tests {
     }
 
     #[test]
+    fn continued_line_allocates_the_joined_run_once() {
+        let line = make_layout((0..1024).map(|i| glyph_at(i as f32, i)).collect());
+        let mut tail = make_layout((0..80).map(|i| glyph_at(i as f32, i)).collect());
+        tail.len = 80;
+        tail.width = px(80.);
+        let joined = line.continued_by(&tail, 960, 1008).unwrap();
+        assert_eq!(joined.len, 1040);
+        assert_eq!(joined.width, px(1040.));
+        assert_eq!(joined.runs.len(), 1);
+        let glyphs = &joined.runs[0].glyphs;
+        assert_eq!(glyphs.len(), 1040);
+        for (i, glyph) in glyphs.iter().enumerate() {
+            assert_eq!(glyph.index, i);
+            assert_eq!(glyph.position, point(px(i as f32), px(0.)));
+        }
+        assert_eq!(glyphs.glyphs.capacity(), glyphs.len());
+    }
+
+    #[test]
+    fn continued_line_rechecks_order_after_cutting_off_the_tail() {
+        let mut old = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(2., 0),
+            glyph_at(10., 2),
+            glyph_at(20., 3),
+            glyph_at(9., 4),
+        ]);
+        let mut tail = make_layout(vec![glyph_at(0., 0), glyph_at(10., 1), glyph_at(20., 2)]);
+        let joined = old.continued_by(&tail, 2, 3).unwrap();
+        let glyphs = &joined.runs[0].glyphs;
+        assert_eq!(glyphs.position_order, GlyphPositionOrder::NonDecreasing);
+        assert_eq!(glyphs.order, GlyphIndexOrder::Ascending);
+        assert_eq!(glyphs.last().unwrap().index, 4);
+        tail.runs[0].glyphs.push(glyph_at(18., 2));
+        let joined = old.continued_by(&tail, 2, 3).unwrap();
+        assert_eq!(
+            joined.runs[0].glyphs.position_order,
+            GlyphPositionOrder::Unordered
+        );
+        old.runs[0].glyphs = ShapedGlyphs::from_vec(vec![
+            glyph_at(2., 0),
+            glyph_at(0., 0),
+            glyph_at(10., 2),
+            glyph_at(20., 3),
+        ]);
+        let joined = old
+            .continued_by(&make_layout(vec![glyph_at(0., 0), glyph_at(10., 1)]), 2, 3)
+            .unwrap();
+        assert_eq!(
+            joined.runs[0].glyphs.position_order,
+            GlyphPositionOrder::Unordered
+        );
+        tail.runs[0].font_id = FontId(1);
+        assert!(old.continued_by(&tail, 2, 3).is_none());
+    }
+
+    #[test]
     fn split_preserves_glyph_order_across_run_joins() {
         for indices in [
             [1, 1, 1, 1],
