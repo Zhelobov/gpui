@@ -483,31 +483,43 @@ fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
 
 /// Covers the sprites whose pixels in the atlas were replaced since the last frame.
 fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, mut damage: impl FnMut(DamageRegion)) {
-    let mut add = |tile: &AtlasTile, painted: DamageRegion| {
-        if atlas.touches(tile) {
-            damage(painted);
-        }
-    };
     if atlas.is_empty() {
         return;
     }
+    let mut last_page = None;
+    let mut page_written = false;
+    let mut changed = |tile: &AtlasTile| {
+        if last_page != Some(tile.texture_id) {
+            last_page = Some(tile.texture_id);
+            page_written = match atlas {
+                AtlasChanges::Tiles(writes) => writes.iter().any(|(id, _)| *id == tile.texture_id),
+                AtlasChanges::Everything => true,
+            };
+        }
+        page_written && atlas.touches(tile)
+    };
     for sprite in &scene.monochrome_sprites {
-        add(
-            &sprite.tile,
-            sprite_region(&sprite.bounds, &sprite.content_mask, &sprite.transformation),
-        );
+        if changed(&sprite.tile) {
+            damage(sprite_region(
+                &sprite.bounds,
+                &sprite.content_mask,
+                &sprite.transformation,
+            ));
+        }
     }
     for sprite in &scene.subpixel_sprites {
-        add(
-            &sprite.tile,
-            sprite_region(&sprite.bounds, &sprite.content_mask, &sprite.transformation),
-        );
+        if changed(&sprite.tile) {
+            damage(sprite_region(
+                &sprite.bounds,
+                &sprite.content_mask,
+                &sprite.transformation,
+            ));
+        }
     }
     for sprite in &scene.polychrome_sprites {
-        add(
-            &sprite.tile,
-            DamageRegion::painted(&sprite.bounds, &sprite.content_mask),
-        );
+        if changed(&sprite.tile) {
+            damage(DamageRegion::painted(&sprite.bounds, &sprite.content_mask));
+        }
     }
 }
 
@@ -611,6 +623,60 @@ mod tests {
         }
         scene.finish();
         damage.advance(&scene, &AtlasChanges::default(), target, buffer_count)
+    }
+
+    #[test]
+    fn only_a_replaced_glyph_on_a_changed_page_damages_its_mask() {
+        use crate::{AtlasTextureId, AtlasTextureKind, TileId, size};
+
+        let glyph = |index, cell, x| {
+            let bounds = quad(x, 10.).bounds;
+            MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile: AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index,
+                        kind: AtlasTextureKind::Monochrome,
+                    },
+                    tile_id: TileId(cell),
+                    bounds: Bounds::new(
+                        point(DevicePixels(cell as i32 * 16), DevicePixels(0)),
+                        size(DevicePixels(16), DevicePixels(16)),
+                    ),
+                    padding: 0,
+                },
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: crate::black(),
+                transformation: TransformationMatrix::unit(),
+            }
+        };
+        let mut changed = glyph(1, 1, 40.);
+        changed.content_mask.bounds = Bounds::new(
+            point(ScaledPixels(36.), ScaledPixels(4.)),
+            size(ScaledPixels(24.), ScaledPixels(32.)),
+        );
+        changed.transformation =
+            TransformationMatrix::unit().translate(point(ScaledPixels(2.), ScaledPixels(0.)));
+        let mut scene = Scene::default();
+        for sprite in [glyph(0, 1, 2.), glyph(1, 0, 20.), changed, glyph(2, 1, 70.)] {
+            scene.insert_primitive(sprite);
+        }
+        scene.finish();
+        let mut history = FrameDamage::default();
+        let mut writes = AtlasChanges::default();
+        history.advance(&scene, &writes, TARGET, 1);
+        writes.add(changed.tile.texture_id, changed.tile.bounds);
+        assert_eq!(
+            history.advance(&scene, &writes, TARGET, 1).bounds,
+            region(35, 3, 61, 37)
+        );
+        writes.add_texture(changed.tile.texture_id);
+        assert_eq!(
+            history.advance(&scene, &writes, TARGET, 1).bounds,
+            region(19, 3, 61, 37)
+        );
     }
 
     #[test]
