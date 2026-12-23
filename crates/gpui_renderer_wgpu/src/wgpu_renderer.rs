@@ -6498,6 +6498,78 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn mixed_glyph_runs_match_the_stably_sorted_frame() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, PlatformAtlas as _, RenderSvgParams, TransformationMatrix};
+        let viewport = device_size(320, 128);
+        for use_texture in [false, true] {
+            let mut r =
+                WgpuHeadlessRenderer::new_for_test(use_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            let alloc = |path: &'static str, w: i32, alpha: u8| {
+                let extent = device_size(w, 16);
+                r.core.atlas.get_or_insert_with(
+                    AtlasKey::Svg(RenderSvgParams {
+                        path: path.into(),
+                        size: extent,
+                    }),
+                    &mut || Ok(Some((extent, vec![alpha; w as usize * 16].into()))),
+                )
+            };
+            let first = alloc("first", 16, 152)?.unwrap();
+            let second = alloc("second", 520, 207)?.unwrap();
+            assert!(second.texture_id.index > first.texture_id.index);
+            for mode in 0..6 {
+                for frame in 0..12usize {
+                    let mut scene = Scene::default();
+                    scene.insert_primitive(test_quad(0., 0., 320., 128., gpui::black()));
+                    for i in 0..400usize {
+                        let j = i % 200;
+                        let k = 27 + frame;
+                        let other = match mode {
+                            0 => (k..k + 6).contains(&i),
+                            1 => (k..k + 80).contains(&i) || i >= 390,
+                            2 => i % 2 == 0,
+                            3 => (k..k + 13).contains(&j),
+                            4 => i < k,
+                            _ => false,
+                        };
+                        let tile = if other { second } else { first };
+                        let x = (i % 40 * 8) as f32 - 1.;
+                        let y = (i / 40 * 12) as f32 + 2.;
+                        scene.monochrome_sprites.push(MonochromeSprite {
+                            tile,
+                            order: 2,
+                            animation: Default::default(),
+                            bounds: scaled_bounds(x, y, 12., 14.),
+                            content_mask: ContentMask {
+                                bounds: scaled_bounds(2., 2., 312., 118.),
+                            },
+                            color: gpui::rgb(((i * 8191 + frame * 3841) & 0xffffff) as u32).into(),
+                            transformation: TransformationMatrix::unit()
+                                .rotate(gpui::Radians(0.002 * frame as f32)),
+                        });
+                    }
+                    let mut expected = scene.monochrome_sprites.clone();
+                    expected.sort_by_key(|s| (s.order, s.tile.texture_id.index));
+                    scene.finish();
+                    assert!(
+                        scene
+                            .monochrome_sprites
+                            .iter()
+                            .map(|s| s.bounds)
+                            .eq(expected.iter().map(|s| s.bounds))
+                    );
+                    let actual = r.render_scene_to_image(&scene, viewport)?;
+                    scene.monochrome_sprites = expected;
+                    let reference = r.render_scene_to_image(&scene, viewport)?;
+                    assert!(actual.pixels().iter().any(|p| *p != actual.pixels()[0]));
+                    assert_images_within(&actual, &reference, 0, "mixed glyph pages");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wgpu_partial_redraw_uploads_only_the_needed_sprite_range() -> anyhow::Result<()> {
         use gpui::{AtlasKey, PlatformAtlas as _, RenderSvgParams, TransformationMatrix};
 
