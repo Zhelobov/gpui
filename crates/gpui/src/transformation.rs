@@ -573,4 +573,79 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn extreme_and_fractional_transforms_match_all_original_edges() {
+        let edges = |b: Bounds<ScaledPixels>| {
+            [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0].map(|v| {
+                if v.is_nan() {
+                    f32::NAN.to_bits()
+                } else {
+                    v.to_bits()
+                }
+            })
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        let constants = [
+            0.,
+            -0.,
+            1.,
+            -1.,
+            f32::EPSILON,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ];
+        for i in 0..1_048_576 {
+            let mut value = || {
+                let v = next();
+                match i % 4 {
+                    0 => constants[v as usize % constants.len()],
+                    1 => f32::from_bits(v),
+                    2 => (v as i32 % 2097152) as f32 * 0.0009765625,
+                    _ => (v as i32) as f32 * 0.00000017,
+                }
+            };
+            let b = Bounds::new(
+                point(ScaledPixels(value()), ScaledPixels(value())),
+                size(ScaledPixels(value()), ScaledPixels(value())),
+            );
+            let t = TransformationMatrix {
+                rotation_scale: [[value(), value()], [value(), value()]],
+                translation: [value(), value()],
+            };
+            let reference = if t.is_unit() {
+                b
+            } else {
+                let [[xx, xy], [yx, yy]] = t.rotation_scale;
+                let [tx, ty] = t.translation;
+                let coords =
+                    [b.origin, b.top_right(), b.bottom_left(), b.bottom_right()].map(|p| {
+                        point(
+                            ScaledPixels(xx * p.x.0 + xy * p.y.0 + tx),
+                            ScaledPixels(yx * p.x.0 + yy * p.y.0 + ty),
+                        )
+                    });
+                let [first, rest @ ..] = coords;
+                Bounds::from_corners(
+                    rest.iter().fold(first, |min, p| min.min(p)),
+                    rest.iter().fold(first, |max, p| max.max(p)),
+                )
+            };
+            assert_eq!(
+                edges(t.transform_bounds(b)),
+                edges(reference),
+                "{i} {t:?} {b:?}"
+            );
+        }
+    }
 }
