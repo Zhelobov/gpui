@@ -1342,12 +1342,116 @@ fn hover_hitbox_query(case: &HoverCase, cx: &mut BenchAppContext) {
     });
 }
 
+fn atlas_damage(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("FrameDamage/atlas");
+    for (name, lines, writes, same) in [
+        ("other-page", 32, 1, false),
+        ("other-page", 32, 48, false),
+        ("short", 4, 0, false),
+        ("typing", 32, 0, false),
+        ("two-edits", 32, 0, false),
+        ("four-edits", 32, 0, false),
+        ("five-edits", 32, 0, false),
+        ("scroll", 32, 0, false),
+        ("same-page", 32, 48, true),
+        ("idle", 32, 0, false),
+    ] {
+        let mut fixture = None;
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(criterion::BenchmarkId::new(name, writes), |bencher| {
+            let (scene, changes, damage, target) = fixture.get_or_insert_with(|| {
+                let mut scene = Scene::default();
+                insert_lines(&mut scene, lines);
+                let mut tile = glyph_tile(0);
+                tile.texture_id.kind = AtlasTextureKind::Polychrome;
+                let image =
+                    Bounds::new(point(px(800.), px(400.)), size(px(32.), px(32.))).scale(1.);
+                scene.insert_primitive(gpui::PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 1.,
+                    bounds: image,
+                    content_mask: ContentMask { bounds: image },
+                    corner_radii: Default::default(),
+                });
+                scene.finish();
+                for (i, sprite) in scene.monochrome_sprites.iter_mut().enumerate() {
+                    sprite.tile.bounds.origin = point(
+                        DevicePixels((i % 64 * 16) as i32),
+                        DevicePixels((i / 64 * 16) as i32),
+                    );
+                }
+                assert_eq!(scene.monochrome_sprites.len(), lines * 80);
+                let mut changes = AtlasChanges::default();
+                for i in 0..writes {
+                    let mut changed = if same { glyph_tile(0) } else { tile };
+                    changed.bounds.origin.x = DevicePixels((i % 32) * 32);
+                    changed.bounds.origin.y = DevicePixels((i / 32) * 32);
+                    changes.add(changed.texture_id, changed.bounds);
+                }
+                let target = FrameTarget {
+                    width: 1024,
+                    height: 1024,
+                    clear_color: [0., 0., 0., 1.],
+                };
+                let mut damage = FrameDamage::default();
+                damage.advance(&scene, &AtlasChanges::default(), target, 1);
+                let actual = damage.advance(&scene, &changes, target, 1);
+                if writes == 0 {
+                    assert!(actual.bounds.is_empty());
+                } else if same {
+                    assert!(!actual.bounds.is_empty() && actual.bounds.right < 800);
+                } else {
+                    assert_eq!(
+                        actual.bounds,
+                        DamageRegion {
+                            left: 799,
+                            top: 399,
+                            right: 833,
+                            bottom: 433
+                        }
+                    );
+                }
+                (scene, changes, damage, target)
+            });
+            let moving = match name {
+                "typing" => 1,
+                "scroll" => lines * 80,
+                _ => 0,
+            };
+            let edits = match name {
+                "two-edits" => 2,
+                "four-edits" => 4,
+                "five-edits" => 5,
+                _ => 0usize,
+            };
+            let mut dx = 0.25f32;
+            report.iter(bencher, || {
+                for sprite in &mut scene.monochrome_sprites[..moving] {
+                    sprite.bounds.origin.x.0 += dx;
+                }
+                for k in 0..edits {
+                    let i = k * (lines * 80 - 1) / (edits - 1);
+                    scene.monochrome_sprites[i].bounds.origin.x.0 += dx;
+                }
+                dx = -dx;
+                black_box(damage.advance(black_box(&*scene), black_box(&*changes), *target, 1));
+            });
+        });
+        report.print("  ");
+    }
+    group.finish();
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths, hover_hitbox_query
+    targets = atlas_damage, paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths, hover_hitbox_query
 );
 gpui::bench_main!(benches);
