@@ -1,0 +1,122 @@
+name: Compare Metal damage and instance uploads in one visibility loop
+on:
+  push:
+    branches: [checks/metal-damage-uploads]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            flags="--features gpui_renderer_metal/runtime_shaders"
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+
+      - name: Build both renderers with the same allocation counters
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer.rs
+          for v in A B; do
+            git restore --worktree -- "$src"
+            if [[ "$v" == A ]]; then git restore --source HEAD~2 --worktree -- "$src"; fi
+            if [[ "$v" == A ]]; then
+              sed 's/let extra_bytes = 0usize;/let extra_bytes = scratch.monochrome_sprites.capacity()*std::mem::size_of::<gpui::MonochromeSprite>();/' startup/measure.rs >> "$src"
+              grep 'let extra_bytes = scratch' "$src"
+            else
+              cat startup/measure.rs >> "$src"
+            fi
+            shasum -a 256 "$src" startup/src/main.rs startup/measure.rs
+            cargo build --manifest-path startup/Cargo.toml --locked --release $FLAGS
+            cp startup/target/release/renderer-startup "$RUNNER_TEMP/$v"
+          done
+          git restore --worktree -- "$src"
+      - name: Compare contiguous and fragmented damage through Metal writes and BGRA readback
+        run: |
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import os,subprocess,re,math,statistics as st
+          root=Path(os.environ['RUNNER_TEMP'])
+          def measure(v,n):
+              p=subprocess.run([str(root/v),str(n)],capture_output=True,timeout=140,text=True)
+              if p.returncode:print(p.stderr[-1500:]);p.check_returncode()
+              data={}
+              for l in p.stdout.splitlines():
+                  if l.startswith('pixels '):print(v,l)
+                  if not l.startswith('upload '):continue
+                  _,case,count,samples,capacity,median,p95=l.split()
+                  assert int(samples)==n
+                  data[case]=int(count),int(capacity),float(median),float(p95)
+              assert len(data)==7
+              return data
+          for n in (2,8):
+              for v in "AB":measure(v,n)
+          trials=[]
+          for i in range(12):
+              trials.append({v:measure(v,72) for v in ('AB' if i%2==0 else 'BA')})
+          for case in trials[0]['A']:
+              assert len({t[v][case][0] for t in trials for v in 'AB'})==1
+              for idx,label in [(1,'allocated'),(2,'median'),(3,'p95')]:
+                  a,b=([t[v][case][idx] for t in trials] for v in 'AB')
+                  x,y=map(st.median,[a,b])
+                  print('compare',case,label,x,y,round((y/x-1)*100,2) if x else 'n/a','wins',sum(aa>bb for aa,bb in zip(a,b)))
+          PY
+      - name: Confirm that an incorrect starting offset fails the tests
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer.rs
+          git restore --worktree -- "$src"
+          python3 - <<'PY'
+          from pathlib import Path
+          file=Path('crates/gpui_renderer_metal/src/metal_renderer.rs')
+          src=file.read_text()
+          key="            items: &items[start..start + count],\n            start,"
+          assert src.count(key)==1
+          file.write_text(src.replace(key,key.replace("            start,", "            start: 0,")))
+          PY
+          if cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- one_visible_run_uploads_from_the_scene_without_offsets partial_uploads_preserve_every_batch_boundary > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'one_visible_run_uploads_from_the_scene_without_offsets ... FAILED' "$RUNNER_TEMP/red"
+          grep 'partial_uploads_preserve_every_batch_boundary ... FAILED' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$src"
+      - name: Run renderer tests and build for iOS simulator
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui_renderer_metal/src/metal_renderer.rs
+          git diff --exit-code
+          cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- --test-threads=1
+          rustup target add aarch64-apple-ios-sim
+          cargo check --locked -p gpui_renderer_metal --target aarch64-apple-ios-sim --features runtime_shaders
