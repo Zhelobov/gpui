@@ -1809,6 +1809,79 @@ mod tests {
     }
 
     #[test]
+    fn partial_updates_through_multiple_intermediates_match_a_full_draw() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut reference = WgpuHeadlessRenderer::new()?;
+        for count in 2..=9 {
+            for mode in 0..3 {
+                for frame in 0..11 {
+                    let area = [8., 8., 48., 48.];
+                    let mut effect = test_effects::inversion(area, SIZE);
+                    let invert = effect.steps.remove(0);
+                    let copy = test_effects::image_over(test_effects::green_image(), area, SIZE)
+                        .steps
+                        .remove(0);
+                    let mut held = Vec::new();
+                    for index in 0..count {
+                        effect.textures.push(EffectTexture {
+                            size: SIZE,
+                            format: EffectFormat::Rgba8Unorm,
+                            mip_levels: if mode == 2 { 2 } else { 1 },
+                        });
+                        let mut capture = invert.clone();
+                        if let EffectStep::Draw { target, area, .. } = &mut capture {
+                            *target = EffectTarget::Texture { index, mip: 0 };
+                            *area = None;
+                        }
+                        let mut composite = copy.clone();
+                        if let EffectStep::Draw { bindings, .. } = &mut composite {
+                            bindings[1] = if index % 2 == 0 {
+                                EffectBinding::Texture(index)
+                            } else {
+                                EffectBinding::TextureMip(index, 0)
+                            };
+                        }
+                        effect.steps.push(capture);
+                        if mode == 1 {
+                            held.push(composite)
+                        } else {
+                            effect.steps.push(composite);
+                        }
+                    }
+                    effect.steps.extend(held);
+                    let mut scene = Scene::default();
+                    scene.insert_primitive(quad(0., 0., 64., 64., gpui::green()));
+                    scene.insert_primitive(quad(
+                        10.,
+                        10.,
+                        4.,
+                        4.,
+                        if frame % 2 == 0 {
+                            gpui::red()
+                        } else {
+                            gpui::blue()
+                        },
+                    ));
+                    paint(&mut scene, effect, 64.);
+                    scene.finish();
+                    let damage = Bounds {
+                        origin: gpui::point(DevicePixels(8), DevicePixels(8)),
+                        size: gpui::size(DevicePixels(8), DevicePixels(8)),
+                    };
+                    renderer.render_scene_damaged(&scene, size(), (frame > 0).then_some(damage))?;
+                    let actual = renderer.read_image()?;
+                    let full = reference.render_scene_to_image(&scene, size())?;
+                    assert!(
+                        actual == full,
+                        "mismatch at {frame} with {count} layers mode {mode}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn consecutive_full_draws_reuse_one_effect_target() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let area = [0., 0., 64., 64.];

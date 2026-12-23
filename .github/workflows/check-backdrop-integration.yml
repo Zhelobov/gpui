@@ -1,0 +1,56 @@
+name: Check attachment reuse on partial redraws and clips with inherited opacity
+on:
+  push:
+    branches: [checks/verify-latest-effects]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Exercise partial redraws and inherited group opacity
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p gpui --lib clip_strips_do_not_cull_through_translucent_ancestors
+          cargo test --release --locked -p gpui_renderer_wgpu --lib partial_updates_through_multiple_intermediates_match_a_full_draw
+      - name: Run stock suites with only the candidate commits over upstream
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --source HEAD~ --worktree -- crates/gpui/src/scene.rs crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
+          cargo test --release --locked -p gpui --lib -- --test-threads=2
+          cargo test --release --locked -p gpui_renderer_wgpu --lib -- --test-threads=1
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked -p gpui_renderer_wgpu --target wasm32-unknown-unknown

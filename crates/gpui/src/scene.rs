@@ -4135,6 +4135,36 @@ mod tests {
     }
 
     #[test]
+    fn clip_strips_do_not_cull_through_translucent_ancestors() {
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            for alpha in [0.25, 0.75, 1.] {
+                let mut scene = Scene::default();
+                scene.set_composite_recording(true);
+                let base = test_quad(16., 110., 78., 90., 0.5);
+                scene.insert_primitive(base);
+                scene.push_layer();
+                scene.set_open_layer_opacity(alpha);
+                scene.push_layer();
+                scene.set_open_layer_opacity(1.);
+                let mut panel = test_quad(0.25, 0.25, 480., 320., 1.);
+                panel.corner_radii = Corners::all(ScaledPixels(64.));
+                panel.corner_curve = curve;
+                panel.content_mask.bounds = test_quad(0.25, 0.25, 100., 320., 1.).bounds;
+                panel.border_widths = Edges::all(ScaledPixels(8.));
+                scene.insert_primitive(panel);
+                scene.pop_layer();
+                scene.pop_layer();
+                scene.finish();
+                assert_eq!(scene.culled_primitives(), usize::from(alpha == 1.));
+                assert_eq!(
+                    scene.quads.iter().any(|q| q.bounds == base.bounds),
+                    alpha < 1.
+                );
+            }
+        }
+    }
+
+    #[test]
     fn composite_occlusion_respects_inherited_opacity() {
         let mut scene = Scene::default();
         scene.set_composite_recording(true);
