@@ -1,0 +1,119 @@
+name: Check Metal avatar atlas shelf allocation and retirement
+on:
+  push:
+    branches: [checks/metal-image-shelves]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            if ! xcodebuild -downloadComponent MetalToolchain || ! xcrun metal --version; then
+              flags="--features gpui_renderer_metal/runtime_shaders"
+            fi
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+      - name: Compare original and reduced image pages
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_atlas.rs
+          git log --oneline -3
+          git restore --source=HEAD~2 --worktree -- "$src"
+          for v in A B; do
+            if [[ "$v" == B ]];then git restore --worktree -- "$src";fi
+            shasum -a 256 "$src" startup/src/main.rs
+            cargo build --manifest-path startup/Cargo.toml --release --locked $FLAGS
+            cp startup/target/release/renderer-startup "$RUNNER_TEMP/$v"
+          done
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1;fi
+          git diff --exit-code
+      - name: Run exact pixel checks and eight alternating pairs
+        run: |
+          python3 - <<'PY'
+          import math,os,re,statistics as st,subprocess
+          def measure(v,n):
+              executable=os.path.join(os.environ['RUNNER_TEMP'],v)
+              r=subprocess.run(['/usr/bin/time','-l',executable,str(n)],text=True,capture_output=True,timeout=195)
+              if r.returncode:print(r.stderr[-1200:]);r.check_returncode()
+              data={}
+              for l in r.stdout.splitlines():
+                  if l.startswith('grid '):
+                      side,count,i,*values=map(int,l.split()[1:])
+                      if i:data.setdefault((side,count),[]).append(values)
+              assert len(data)==5
+              peak=int(re.search(r'(\d+)\s+maximum resident set size',r.stderr)[1])
+              stats={'peak RSS MiB':peak/2**20}
+              for (side,count),rows in data.items():
+                  assert len(rows)==n
+                  for col,name,scale in zip(zip(*rows),['bytes','pages','batches','prepare','total'],[1,1,1,1000,1000]):
+                      key=f'{side}x{count} {name}'
+                      stats[key]=st.median(col)/scale
+                      if scale>1:stats[key+' p95']=sorted(col)[math.ceil(.95*n)-1]/scale
+              print(v,n,*(round(x,3) for x in stats.values()),flush=True)
+              return stats
+          for n in [1,4]:
+              for v in 'AB':measure(v,n)
+          data={'A':[],'B':[]}
+          for i in range(8):
+              for v in ('AB' if i%2==0 else 'BA'):data[v].append(measure(v,32))
+          for k in data['A'][0]:
+              a,b=([r[k] for r in data[v]] for v in 'AB')
+              x,y=map(st.median,[a,b])
+              print('compare',k,round(x,3),round(y,3),round((y/x-1)*100,2) if x else 'n/a','wins',sum(aa>bb for aa,bb in zip(a,b)))
+          PY
+      - name: Check that the added test rejects the old allocator
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_atlas.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          p=Path('crates/gpui_renderer_metal/src/metal_atlas.rs')
+          base=subprocess.check_output(['git','show','HEAD~2:'+str(p)],text=True)
+          s=p.read_text()
+          pos='#[cfg(test)]\nmod tests {'
+          p.write_text(base[:base.index(pos)]+s[s.index(pos):])
+          PY
+          if cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib small_image_pages_keep > "$RUNNER_TEMP/red" 2>&1; then exit 1; fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'small_image_pages_keep_all_avatar_rows_across_page_reuse ... FAILED' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$src"
+          git diff --exit-code
+      - name: Check Metal rendering and the iOS simulator target
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui_renderer_metal/src/metal_atlas.rs
+          cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- --test-threads=1
+          rustup target add aarch64-apple-ios-sim
+          cargo check -p gpui_renderer_metal --target aarch64-apple-ios-sim --locked --features runtime_shaders
