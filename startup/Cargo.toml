@@ -1,0 +1,16 @@
+[package]
+name = "panel-check"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+gpui = { path = "../crates/gpui", features = ["bench-support"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_renderer_wgpu = { path = "../crates/gpui_renderer_wgpu", features = ["bench-support"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_renderer_metal = { path = "../crates/gpui_renderer_metal", features = ["bench-support"] }
+objc2 = "0.6"
