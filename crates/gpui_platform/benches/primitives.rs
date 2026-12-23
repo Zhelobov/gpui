@@ -933,6 +933,79 @@ fn insert_lines(scene: &mut Scene, lines: usize) {
     }
 }
 
+fn mixed_glyph_pages(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("Primitives/pages");
+    for (name, lines) in [
+        ("plain", 64),
+        ("word", 4),
+        ("word", 32),
+        ("word", 64),
+        ("line", 64),
+        ("split", 64),
+        ("wrap", 64),
+        ("two-words", 64),
+        ("sparse", 64),
+        ("alternating", 64),
+        ("mixed", 64),
+        ("overlap", 64),
+    ] {
+        let count = lines * 80;
+        let mut scene = Scene::default();
+        insert_lines(&mut scene, lines);
+        let mut input = scene.monochrome_sprites.clone();
+        let mid = count / 2;
+        for (i, sprite) in input.iter_mut().enumerate() {
+            sprite.order = 1;
+            sprite.tile.texture_id.index = match name {
+                "plain" => 0,
+                "word" => u32::from((mid..mid + 6).contains(&i)),
+                "line" => u32::from((mid..mid + 80).contains(&i)),
+                "split" => u32::from(i < mid),
+                "wrap" => u32::from(i < count / 8),
+                "two-words" => {
+                    u32::from((mid..mid + 6).contains(&i) || (mid + 60..mid + 68).contains(&i))
+                }
+                "sparse" => u32::from((mid..mid + 6).contains(&i)) * 100000,
+                "alternating" => (i % 2) as u32,
+                "mixed" => (i as u32).wrapping_mul(2654435761) >> 28,
+                "overlap" => ((i % mid) * 5 / mid) as u32,
+                _ => unreachable!(),
+            };
+        }
+        let mut expected = input.clone();
+        expected.sort_by_key(|s| (s.order, s.tile.texture_id.index));
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(format!("{name}-{lines}"), |bencher| {
+            let mut steps = 0;
+            report.discard_pending();
+            bencher.iter_batched_ref(
+                || {
+                    let mut next = Scene::default();
+                    next.monochrome_sprites.clone_from(&input);
+                    steps += 1;
+                    next
+                },
+                |next| next.finish(),
+                criterion::BatchSize::PerIteration,
+            );
+            report.record_sample(steps);
+        });
+        report.print("  ");
+        scene.monochrome_sprites.clone_from(&input);
+        scene.finish();
+        assert_eq!(scene.monochrome_sprites.len(), count);
+        assert!(
+            scene
+                .monochrome_sprites
+                .iter()
+                .zip(&expected)
+                .all(|(s, e)| s.tile.tile_id == e.tile.tile_id
+                    && s.tile.texture_id == e.tile.texture_id)
+        );
+    }
+    group.finish();
+}
+
 fn text_lines(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
     let mut group = criterion.benchmark_group("Primitives/lines");
     for lines in [4, 32, 64] {
@@ -1348,6 +1421,6 @@ gpui::bench_group!(
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths, hover_hitbox_query
+    targets = paint_rectangles, scene_ordering, scene_finish, mixed_glyph_pages, text_lines, repaint_paths, bin_winding_paths, hover_hitbox_query
 );
 gpui::bench_main!(benches);
