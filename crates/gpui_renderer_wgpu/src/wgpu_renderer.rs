@@ -329,16 +329,42 @@ impl<T> Default for CompactedInstances<T> {
 impl<T: Copy> CompactedInstances<T> {
     const BLOCK_SIZE: usize = u64::BITS as usize;
 
+    fn clear(&mut self) {
+        self.items.clear();
+        self.blocks.clear();
+        self.first = 0..0;
+        self.tail_start = 0;
+    }
+
+    fn prepare_glyphs(
+        &mut self,
+        source: &[T],
+        regions: &[DamageRect],
+        mut geometry: impl FnMut(&T) -> (Bounds<ScaledPixels>, &gpui::ContentMask<ScaledPixels>),
+    ) {
+        if regions.len() <= 1 {
+            self.prepare(source, regions, |item, region| {
+                let (bounds, mask) = geometry(item);
+                region.intersects_clipped(bounds, mask)
+            });
+            return;
+        }
+        self.clear();
+        self.collect_visible(source, |item| {
+            let (bounds, mask) = geometry(item);
+            regions
+                .iter()
+                .any(|region| region.intersects_clipped(bounds, mask))
+        });
+    }
+
     fn prepare(
         &mut self,
         source: &[T],
         regions: &[DamageRect],
         mut visible: impl FnMut(&T, DamageRect) -> bool,
     ) {
-        self.items.clear();
-        self.blocks.clear();
-        self.first = 0..0;
-        self.tail_start = 0;
+        self.clear();
         match regions {
             [] => {}
             &[region] => self.collect_visible(source, |item| visible(item, region)),
@@ -505,15 +531,15 @@ impl InstanceScratch {
                 region.intersects_clipped(underline.bounds, &underline.content_mask)
             });
         self.monochrome_sprites
-            .prepare(&scene.monochrome_sprites, regions, |sprite, region| {
-                region.intersects_clipped(
+            .prepare_glyphs(&scene.monochrome_sprites, regions, |sprite| {
+                (
                     sprite.transformation.transform_bounds(sprite.bounds),
                     &sprite.content_mask,
                 )
             });
         self.subpixel_sprites
-            .prepare(&scene.subpixel_sprites, regions, |sprite, region| {
-                region.intersects_clipped(
+            .prepare_glyphs(&scene.subpixel_sprites, regions, |sprite| {
+                (
                     sprite.transformation.transform_bounds(sprite.bounds),
                     &sprite.content_mask,
                 )
@@ -4685,6 +4711,32 @@ mod tests {
     };
     #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn glyph_bounds_are_computed_once_across_damage_regions() {
+        let bounds = |x, width| {
+            Bounds::new(
+                gpui::point(ScaledPixels(x), ScaledPixels(1.)),
+                gpui::size(ScaledPixels(width), ScaledPixels(6.)),
+            )
+        };
+        let mask = ContentMask {
+            bounds: bounds(0., 40.),
+        };
+        let source = [2., 12., 22., 32., 42.].map(|x| (bounds(x, 4.), mask));
+        let regions = [0, 20, 40].map(|x| DamageRect::from_scissor((x, 0, 8, 8)));
+        let mut compacted = CompactedInstances::default();
+        for count in [3, 0, 1, 2] {
+            let mut transforms = 0;
+            compacted.prepare_glyphs(&source, &regions[..count], |(rect, clip)| {
+                transforms += 1;
+                (*rect, clip)
+            });
+            assert_eq!(transforms, if count == 0 { 0 } else { source.len() });
+            let expected = [source[0], source[2]];
+            assert_eq!(compacted.items_or(&source), &expected[..count.min(2)]);
+        }
+    }
 
     #[test]
     fn compacted_batches_preserve_order_across_visibility_blocks() {
