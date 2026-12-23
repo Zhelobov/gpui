@@ -95,69 +95,6 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
-#[gpui::bench(inputs = ["tiny", "short", "long", "wide", "narrow"], input_name = "styled_reflow", group = "LineLayout")]
-fn styled_reflow(case: &&str, cx: &mut BenchAppContext) {
-    let system = cx.read(|app| app.text_system().clone());
-    system
-        .add_fonts(vec![
-            std::borrow::Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
-            )),
-            std::borrow::Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
-            )),
-        ])
-        .unwrap();
-    let span = "some words with different lengths ".repeat(if matches!(*case, "tiny" | "short") {
-        1
-    } else {
-        8
-    });
-    let count = if *case == "tiny" { 3 } else { 12 };
-    let text = SharedString::from(span.repeat(count));
-    let runs = (0..count)
-        .map(|i| TextRun {
-            len: span.len(),
-            font: if i % 2 == 0 {
-                font("IBM Plex Sans")
-            } else {
-                font("IBM Plex Sans").italic()
-            },
-            ..Default::default()
-        })
-        .collect::<Vec<_>>();
-    let width = match *case {
-        "wide" => 960.,
-        "narrow" => 32.,
-        "tiny" => 144.,
-        _ => 320.,
-    };
-    let batch = || {
-        let window = WindowTextSystem::new(system.clone());
-        let line = window.layout_line(&text, px(12.), &runs, None);
-        assert!(line.runs.len() > 1);
-        let mut previous = usize::MAX;
-        for i in 0..32 {
-            let fitted = window
-                .shape_text(
-                    text.clone(),
-                    px(12.),
-                    &runs,
-                    Some(px(width + i as f32 * 2.)),
-                    None,
-                )
-                .unwrap();
-            assert!(Arc::ptr_eq(&line, &fitted[0].unwrapped_layout));
-            let breaks = fitted[0].wrap_boundaries().len();
-            assert!(breaks > 0 && breaks <= previous);
-            previous = breaks;
-            black_box(fitted);
-        }
-    };
-    batch();
-    cx.bench_iter(|_| batch());
-}
-
 /// 10,000 distinct chat lines in four scripts, each shaped at three widths. `cold`
 /// starts from an empty cache; `warm` repeats lines the cache already holds. `rewrap`
 /// ends a frame after each pass and alternates between two sets of widths, so every
@@ -483,6 +420,62 @@ fn styled_fonts(system: &dyn gpui::PlatformTextSystem) -> [gpui::FontId; 2] {
     ]
 }
 
+#[gpui::bench(inputs = ["tiny", "short", "long", "wide", "narrow"], input_name = "styled_reflow", group = "LineLayout")]
+fn styled_reflow(case: &&str, cx: &mut BenchAppContext) {
+    let platform = gpui_platform::current_text_system();
+    let [regular, italic] = styled_fonts(platform.as_ref());
+    assert_ne!(regular, italic);
+    let system = Arc::new(gpui::TextSystem::new(platform));
+    let span = "some words with different lengths ".repeat(if matches!(*case, "tiny" | "short") {
+        1
+    } else {
+        8
+    });
+    let count = if *case == "tiny" { 3 } else { 12 };
+    let text = SharedString::from(span.repeat(count));
+    let runs = (0..count)
+        .map(|i| TextRun {
+            len: span.len(),
+            font: if i % 2 == 0 {
+                font("IBM Plex Sans")
+            } else {
+                font("IBM Plex Sans").italic()
+            },
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let width = match *case {
+        "wide" => 960.,
+        "narrow" => 32.,
+        "tiny" => 144.,
+        _ => 320.,
+    };
+    let batch = || {
+        let window = WindowTextSystem::new(system.clone());
+        let line = window.layout_line(&text, px(12.), &runs, None);
+        assert!(line.runs.len() > 1);
+        let mut previous = usize::MAX;
+        for i in 0..32 {
+            let fitted = window
+                .shape_text(
+                    text.clone(),
+                    px(12.),
+                    &runs,
+                    Some(px(width + i as f32 * 2.)),
+                    None,
+                )
+                .unwrap();
+            assert!(Arc::ptr_eq(&line, &fitted[0].unwrapped_layout));
+            let breaks = fitted[0].wrap_boundaries().len();
+            assert!(breaks > 0 && breaks <= previous);
+            previous = breaks;
+            black_box(fitted);
+        }
+    };
+    batch();
+    cx.bench_iter(|_| batch());
+}
+
 #[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts"], input_name = "styled_line", group = "LineLayout")]
 fn styled_line(case: &&str, cx: &mut BenchAppContext) {
     let system = gpui_platform::current_text_system();
@@ -727,13 +720,13 @@ gpui::bench_group!(
     benches,
     cache_hits,
     reflow,
-    styled_reflow,
     mixed_scripts,
     paint,
     selection,
     query,
     visual_caret,
     rtl_caret,
+    styled_reflow,
     styled_line,
     styled_paragraphs,
     styled_bidi,

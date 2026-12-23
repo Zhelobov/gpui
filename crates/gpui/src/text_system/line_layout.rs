@@ -1516,10 +1516,10 @@ impl LineLayout {
             while let Some((boundary, _)) =
                 wrapping.next_break((prev_at, prev_x), next_x, wrap_width)
             {
-                if boundaries.len() >= max_boundaries {
+                boundaries.push(boundary);
+                if boundaries.len() == max_boundaries {
                     return false;
                 }
-                boundaries.push(boundary);
             }
             true
         }
@@ -1539,6 +1539,7 @@ impl LineLayout {
                     continue;
                 }
                 let x = glyphs[glyph_ix].position.x;
+                let before = boundaries.len();
                 if let Some(prev_item) = prev
                     && !push_breaks(
                         &mut wrapping,
@@ -1551,17 +1552,11 @@ impl LineLayout {
                 {
                     return boundaries;
                 }
-                if skip {
-                    let start = boundaries
-                        .last()
-                        .map_or(Pixels::ZERO, |boundary| self.glyph(*boundary).position.x);
+                if skip && (glyph_ix == 0 || boundaries.len() != before) {
                     let rest = &glyphs[glyph_ix + 1..];
-                    if rest
-                        .get(7)
-                        .is_some_and(|g| g.position.x - start <= wrap_width)
-                    {
-                        let count =
-                            8 + rest[8..].partition_point(|g| g.position.x - start <= wrap_width);
+                    let fits = |g: &ShapedGlyph| !wrapping.overflows(g.position.x, wrap_width);
+                    if rest.get(7).is_some_and(fits) {
+                        let count = 8 + rest[8..].partition_point(fits);
                         if let Some(index) =
                             WrapPlan::last_preferred(preferred, flat, flat + count - 1)
                         {
