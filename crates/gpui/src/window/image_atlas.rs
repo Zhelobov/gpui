@@ -69,7 +69,8 @@ struct InactiveTextureGroup {
     has_active: bool,
     has_inactive: bool,
     max_last_used_frame: u64,
-    bytes: usize,
+    tile_bytes: usize,
+    charged_bytes: usize,
     eviction_index: Option<usize>,
 }
 
@@ -173,6 +174,7 @@ pub(super) struct WindowImageAtlasCache {
     texture_groups: FxHashMap<AtlasTextureId, InactiveTextureGroup>,
     group_retention: BufferRetention,
     owners: ImageOwners,
+    grouped_active_tiles: Option<usize>,
 }
 
 impl WindowImageAtlasCache {
@@ -185,6 +187,7 @@ impl WindowImageAtlasCache {
             texture_groups: FxHashMap::default(),
             group_retention: BufferRetention::default(),
             owners: ImageOwners::default(),
+            grouped_active_tiles: None,
         }
     }
 
@@ -208,8 +211,17 @@ impl WindowImageAtlasCache {
         let frame_count = data.frame_count();
         let entry = self.resident_tiles.entry(key);
         let drop_requested = match &entry {
-            Entry::Occupied(entry) => entry.get().drop_requested,
+            Entry::Occupied(entry) => {
+                let previous = entry.get();
+                if previous.last_used_frame != self.frame_counter
+                    || previous.texture_id != tile.texture_id
+                {
+                    self.grouped_active_tiles = None;
+                }
+                previous.drop_requested
+            }
             Entry::Vacant(_) => {
+                self.grouped_active_tiles = None;
                 self.owners.add_tile(data);
                 false
             }
@@ -250,6 +262,7 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
+        self.grouped_active_tiles = None;
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
@@ -291,6 +304,7 @@ impl WindowImageAtlasCache {
             size_of::<(ImageTileKey, ResidentImageTile)>(),
         ) {
             self.resident_tiles.shrink_to(target);
+            self.grouped_active_tiles = None;
         }
         self.owners.trim();
         if self.resident_tiles.is_empty() {
@@ -307,6 +321,9 @@ impl WindowImageAtlasCache {
             if let Some(tile) = self.resident_tiles.get_mut(key)
                 && tile.last_used_frame != current_frame
             {
+                if tile.last_used_frame != current_frame.wrapping_sub(1) {
+                    self.grouped_active_tiles = None;
+                }
                 tile.last_used_frame = current_frame;
                 active_tiles += 1;
             }
@@ -315,15 +332,84 @@ impl WindowImageAtlasCache {
         if inactive_tiles != 0 {
             let check_owners = inactive_tiles < active_tiles || self.owners.has_expired_owner();
             let mut groups = std::mem::take(&mut self.texture_groups);
-            self.evict_inactive(sprite_atlas, check_owners, &mut groups);
+            self.evict_inactive(sprite_atlas, active_tiles, check_owners, &mut groups);
             self.texture_groups = groups;
+        } else {
+            self.grouped_active_tiles = None;
+            self.texture_groups.clear();
         }
-        let used = self.texture_groups.len();
-        self.texture_groups.clear();
-        crate::scene::shrink_map(&mut self.texture_groups, &mut self.group_retention, used);
+        if let Some(target) = self.group_retention.shrink_target(
+            self.texture_groups.len(),
+            self.texture_groups.capacity(),
+            size_of::<(AtlasTextureId, InactiveTextureGroup)>(),
+        ) {
+            self.grouped_active_tiles = None;
+            self.texture_groups.clear();
+            self.texture_groups.shrink_to(target);
+        }
     }
 
     fn evict_inactive(
+        &mut self,
+        sprite_atlas: &dyn PlatformAtlas,
+        active_tiles: usize,
+        check_owners: bool,
+        texture_groups: &mut FxHashMap<AtlasTextureId, InactiveTextureGroup>,
+    ) {
+        let current_frame = self.frame_counter;
+        let repeated = self.grouped_active_tiles.take() == Some(active_tiles) && !check_owners;
+        if !repeated {
+            texture_groups.clear();
+            self.group_inactive(sprite_atlas, check_owners, texture_groups);
+        }
+
+        let mut total_inactive_bytes = 0usize;
+        for (&texture_id, group) in texture_groups.iter_mut() {
+            group.charged_bytes = group.tile_bytes;
+            if !group.has_active {
+                let bytes = sprite_atlas.texture_bytes(texture_id);
+                if bytes != 0 {
+                    group.charged_bytes = bytes;
+                }
+            }
+            total_inactive_bytes = total_inactive_bytes.saturating_add(group.charged_bytes);
+        }
+        if total_inactive_bytes <= self.max_inactive_bytes {
+            if !check_owners {
+                self.grouped_active_tiles = Some(active_tiles);
+            }
+            return;
+        }
+
+        let mut evictions = texture_groups
+            .iter()
+            .filter(|(_, group)| group.has_inactive)
+            .map(|(&id, group)| (group.max_last_used_frame, id, Vec::new()))
+            .collect::<Vec<_>>();
+        evictions.sort_unstable_by_key(|(frame, _, _)| *frame);
+        for (index, (_, id, _)) in evictions.iter().enumerate() {
+            if total_inactive_bytes <= self.max_inactive_bytes {
+                break;
+            }
+            let group = texture_groups.get_mut(id).expect("group from this frame");
+            group.eviction_index = Some(index);
+            total_inactive_bytes = total_inactive_bytes.saturating_sub(group.charged_bytes);
+        }
+        for (&key, tile) in &self.resident_tiles {
+            if tile.last_used_frame != current_frame
+                && let Some(index) = texture_groups[&tile.texture_id].eviction_index
+            {
+                evictions[index].2.push(key);
+            }
+        }
+        for key in evictions.into_iter().flat_map(|(_, _, keys)| keys) {
+            if let Some(tile) = self.remove_tile(key) {
+                sprite_atlas.remove(&AtlasKey::from(tile.params));
+            }
+        }
+    }
+
+    fn group_inactive(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
         check_owners: bool,
@@ -345,51 +431,10 @@ impl WindowImageAtlasCache {
             } else {
                 group.has_inactive = true;
                 group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
-                group.bytes = group.bytes.saturating_add(tile.bytes);
+                group.tile_bytes = group.tile_bytes.saturating_add(tile.bytes);
             }
             true
         });
-
-        let mut total_inactive_bytes = 0usize;
-        for (&texture_id, group) in texture_groups.iter_mut() {
-            if !group.has_active {
-                let bytes = sprite_atlas.texture_bytes(texture_id);
-                if bytes != 0 {
-                    group.bytes = bytes;
-                }
-            }
-            total_inactive_bytes = total_inactive_bytes.saturating_add(group.bytes);
-        }
-        if total_inactive_bytes <= self.max_inactive_bytes {
-            return;
-        }
-
-        let mut evictions = texture_groups
-            .iter()
-            .filter(|(_, group)| group.has_inactive)
-            .map(|(&id, group)| (group.max_last_used_frame, id, Vec::new()))
-            .collect::<Vec<_>>();
-        evictions.sort_unstable_by_key(|(frame, _, _)| *frame);
-        for (index, (_, id, _)) in evictions.iter().enumerate() {
-            if total_inactive_bytes <= self.max_inactive_bytes {
-                break;
-            }
-            let group = texture_groups.get_mut(id).expect("group from this frame");
-            group.eviction_index = Some(index);
-            total_inactive_bytes = total_inactive_bytes.saturating_sub(group.bytes);
-        }
-        for (&key, tile) in &self.resident_tiles {
-            if tile.last_used_frame != current_frame
-                && let Some(index) = texture_groups[&tile.texture_id].eviction_index
-            {
-                evictions[index].2.push(key);
-            }
-        }
-        for key in evictions.into_iter().flat_map(|(_, _, keys)| keys) {
-            if let Some(tile) = self.remove_tile(key) {
-                sprite_atlas.remove(&AtlasKey::from(tile.params));
-            }
-        }
     }
 
     fn reap_dropped_images(
@@ -424,6 +469,7 @@ impl WindowImageAtlasCache {
 
     fn remove_tile(&mut self, key: ImageTileKey) -> Option<ResidentImageTile> {
         let tile = self.resident_tiles.remove(&key)?;
+        self.grouped_active_tiles = None;
         self.owners.remove_tile(key);
         Some(tile)
     }
@@ -437,6 +483,7 @@ impl WindowImageAtlasCache {
             if keep(key, tile, &self.owners) {
                 return true;
             }
+            self.grouped_active_tiles = None;
             self.owners.remove_tile(*key);
             sprite_atlas.remove(&AtlasKey::from(tile.params));
             false
@@ -2221,6 +2268,46 @@ mod tests {
             cache.finish_frame(&atlas, &[]);
             assert!(atlas.keys.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn changing_one_visible_tile_can_leave_a_whole_texture_inactive() {
+        for record in [false, true] {
+            let atlas = FixedTextureBytesAtlas::new(4096);
+            let mut cache = super::WindowImageAtlasCache::new(3 * 8 * 8 * 4);
+            let images = std::array::from_fn::<_, 5, _>(|_| make_test_render_image(1, 8, 8));
+            let [a, b, c, d, e] =
+                [0, 1, 2, 3, 4].map(|i| atlas.record(&mut cache, &images[i], (i / 3) as u32));
+            cache.finish_frame(&atlas, &[a, b, c, d, e]);
+            cache.finish_frame(&atlas, &[a, d]);
+            cache.finish_frame(&atlas, &[d, a, d]);
+            assert_eq!(cache.resident_tiles.len(), 5);
+            if record {
+                atlas.record(&mut cache, &images[1], 0);
+            }
+            cache.finish_frame(&atlas, &[a, b]);
+            assert!(cache.resident_tiles.contains_key(&a));
+            assert!(cache.resident_tiles.contains_key(&b));
+            assert!(!cache.resident_tiles.contains_key(&d));
+            assert!(!cache.resident_tiles.contains_key(&e));
+        }
+    }
+
+    #[test]
+    fn repeated_paints_recheck_the_size_of_inactive_textures() {
+        let mut atlas = FixedTextureBytesAtlas::new(0);
+        let mut cache = super::WindowImageAtlasCache::new(3 * 8 * 8 * 4);
+        let images = std::array::from_fn::<_, 4, _>(|_| make_test_render_image(1, 8, 8));
+        let [a, b, c, d] =
+            [0, 1, 2, 3].map(|i| atlas.record(&mut cache, &images[i], (i / 3) as u32));
+        cache.finish_frame(&atlas, &[a, b, c, d]);
+        cache.finish_frame(&atlas, &[d]);
+        cache.finish_frame(&atlas, &[d]);
+        assert_eq!(cache.resident_tiles.len(), 4);
+        atlas.texture_bytes = 4096;
+        cache.finish_frame(&atlas, &[d]);
+        assert_eq!(cache.resident_tiles.len(), 1);
+        assert!(cache.resident_tiles.contains_key(&d));
     }
 
     #[test]
