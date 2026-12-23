@@ -1,0 +1,125 @@
+name: Check sharing a compiled Loom gradient across Metal windows
+on:
+  push:
+    branches: [checks/metal-gradient-shared]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            flags="--features gpui_renderer_metal/runtime_shaders"
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+
+      - name: Use the pinned Loom gradient source for the test only
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/TelegramMessenger/Loom/62d65d5cec063067e3388038e257c941195d0890/Devkit/gpui/src/v2/paint/gpu.rs' -o "$RUNNER_TEMP/loom.rs"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,hashlib
+          data=Path(os.environ['RUNNER_TEMP']+'/loom.rs').read_bytes()
+          assert hashlib.sha256(data).hexdigest()=='0583016fcbdcd553d564d88f9c41617ac50a3c7b5b8644677d245370f337809f'
+          lines=data.decode().split('const SOURCE: &str = r#"',1)[1].split('"#;',1)[0].splitlines()
+          shader=''.join(i.strip()+'\n' for i in lines if i.strip() and not i.strip().startswith('//'))
+          print('Loom shader chars',len(shader))
+          Path('startup/gradient.metal').write_text(shader)
+          PY
+      - name: Build both versions with identical gradient inputs
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer/custom.rs
+          outer=crates/gpui_renderer_metal/src/metal_renderer.rs
+          for v in A B; do
+            git restore --worktree -- "$src" "$outer"
+            if [[ "$v" == A ]]; then
+              git restore --source HEAD~2 --worktree -- "$src" "$outer"
+              cat startup/measure.rs >> "$src"
+            else
+              sed 's/let cache = \&self.custom;/let cache = self.pipelines.custom.borrow();/' startup/measure.rs >> "$src"
+            fi
+            cargo build --manifest-path startup/Cargo.toml --locked --release $FLAGS
+            cp startup/target/release/renderer-startup "$RUNNER_TEMP/$v"
+          done
+          git restore --worktree -- "$src" "$outer"
+          git diff --exit-code
+      - name: Compare first paints, warm scenes, shader identities and pixels
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import subprocess,os,statistics as st,re
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          def run(v,n):
+              f=root/('frame'+v)
+              p=subprocess.run(['/usr/bin/time','-l',str(root/v),str(n),str(f)],text=True,capture_output=True,timeout=140)
+              if p.returncode:print(p.stderr[-1500:]);p.check_returncode()
+              fields=[int(a) for a in next(l for l in p.stdout.splitlines() if l.startswith('program ')).split()[1:]]
+              assert len(fields)==8 and fields[0]==n
+              assert f.stat().st_size==160*256*4*n
+              if v=='B':assert fields[1]==fields[2]==1
+              return fields[1:]+[int(re.search(r'(\d+)\s+maximum resident set size',p.stderr)[1])]
+          for n in (1,2,4,8):
+              for v in 'AB': print('smoke',v,n,run(v,n))
+              trials=[]
+              for i in range(12):
+                  t={v:run(v,n) for v in ('AB' if i%2==0 else 'BA')}
+                  assert (root/'frameA').read_bytes()==(root/'frameB').read_bytes()
+                  trials.append(t)
+              for idx,tag in enumerate(['libraries','pipelines','first_ns','others_ns','total_ns','warm_ns','warm_p95_ns','rss']):
+                  a,b=([t[v][idx] for t in trials] for v in 'AB')
+                  x,y=map(st.median,[a,b])
+                  print('compare',str(n),tag,round(x,2),round(y,2),round(100*y/x-100,2) if x else 'n/a','wins',sum(m>k for m,k in zip(a,b)))
+          PY
+      - name: Check that the test rejects separate pipelines
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          outer=crates/gpui_renderer_metal/src/metal_renderer.rs
+          git restore --worktree -- "$outer" crates/gpui_renderer_metal/src/metal_renderer/custom.rs
+          sed -i '' 's/if let Some(pipelines) = LAST.with_borrow(Weak::upgrade)/if let Some(pipelines) = LAST.with_borrow(Weak::upgrade).filter(|_| false)/' "$outer"
+          if cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib custom_programs_follow_the_device > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'custom_programs_follow_the_device ... FAILED' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$outer"
+      - name: Run renderer tests and build for iOS simulator
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui_renderer_metal/src/metal_renderer/custom.rs crates/gpui_renderer_metal/src/metal_renderer.rs
+          git diff --exit-code
+          cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- --test-threads=1
+          rustup target add aarch64-apple-ios-sim
+          cargo check --locked -p gpui_renderer_metal --target aarch64-apple-ios-sim --features runtime_shaders
