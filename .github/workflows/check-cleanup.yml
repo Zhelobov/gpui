@@ -1,0 +1,97 @@
+name: Measure redraws that keep existing texture groups after GPUI 1465
+on:
+  push:
+    branches: [checks/keep-live-texture-groups]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Compare stock atlas cleanup with a nested timer
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/window/image_atlas.rs
+          for v in A B; do
+            git restore --worktree -- "$src"
+            if [[ "$v" == A ]];then git restore --source HEAD~2 --worktree -- "$src";fi
+            python3 time-cleanup.py
+            cargo bench --locked -p gpui_platform --features bench-support --bench atlas_cleanup --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/compile"
+            bin=$(jq -r 'select(.target.name=="atlas_cleanup" and .executable!=null)|.executable' "$RUNNER_TEMP/compile")
+            cp "$bin" "$RUNNER_TEMP/$v"
+            size "$RUNNER_TEMP/$v"
+            timeout -k 5s 170s "$bin" --test 'atlas_cleanup_(scroll|redraw)' > "$RUNNER_TEMP/smoke"
+            timeout -k 5s 170s "$bin" --bench --quick --noplot 'atlas_cleanup_(scroll|redraw)' > "$RUNNER_TEMP/quick"
+          done
+          git restore --worktree -- "$src"
+          git diff --exit-code
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B";then exit 1;fi
+      - name: Measure six alternating pairs
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4 5 6; do
+            if (( i % 2 )); then order="A B"; else order="B A"; fi
+            for v in $order; do
+              tag="run-$i-$v"
+              echo "$tag"
+              for case in 'atlas_cleanup_scroll' 'atlas_cleanup_redraw.*10000' 'atlas_cleanup_redraw.*100$'; do
+                /usr/bin/time -f 'peak KiB %M' timeout -k 5s 160s "$RUNNER_TEMP/$v" --bench --noplot --warm-up-time 0.4 --measurement-time 1.4 --sample-size 20 --nresamples 5000 --save-baseline "$tag" "$case" > "$RUNNER_TEMP/results"
+                grep -E '^atlas_cleanup|time:   ' "$RUNNER_TEMP/results"
+                python3 cleanup-stats.py "$RUNNER_TEMP/results" "$case" "$tag"
+              done
+            done
+          done
+      - name: Verify that the two new tests detect stale texture charges and changed paints
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/window/image_atlas.rs
+          git restore --worktree -- "$src"
+          sed -i -e 's/if tile.last_used_frame != current_frame.wrapping_sub(1) {/if false {/' -e 's/if !group.has_active {/if !repeated \&\& !group.has_active {/' "$src"
+          if cargo test --release --locked -p gpui --lib -- changing_one_visible_tile_can_leave_a_whole_texture_inactive repeated_paints_recheck_the_size_of_inactive_textures > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'changing_one_visible_tile_can_leave_a_whole_texture_inactive ... FAILED' "$RUNNER_TEMP/red"
+          grep 'repeated_paints_recheck_the_size_of_inactive_textures ... FAILED' "$RUNNER_TEMP/red"
+      - name: Restore uninstrumented code and check the full benchmark and tests
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui/src/window/image_atlas.rs
+          git diff --exit-code
+          cargo bench --locked -p gpui_platform --features bench-support --bench atlas_cleanup --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/compile"
+          bin=$(jq -r 'select(.target.name=="atlas_cleanup" and .executable!=null)|.executable' "$RUNNER_TEMP/compile")
+          timeout -k 5s 170s "$bin" --test
+          cargo test --release --locked -p gpui --lib -- --test-threads=2
+          cargo test --release --locked -p gpui_renderer_wgpu --lib -- --test-threads=1
