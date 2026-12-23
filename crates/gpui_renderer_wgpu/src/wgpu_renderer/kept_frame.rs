@@ -66,6 +66,8 @@ impl WgpuRendererCore {
             1,
         );
         let regions = damage.separate_regions();
+        #[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+        LAST_AREA.set(damage.bounds.area());
         let changed = regions.iter().map(|region| region.area()).sum::<i64>() as f64;
         let mostly_changed =
             changed >= MOSTLY_CHANGED * f64::from(extent.width) * f64::from(extent.height);
@@ -392,6 +394,42 @@ mod tests {
     }
 
     #[test]
+    fn updating_a_grid_of_images_keeps_the_rest_of_the_frame() -> Result<()> {
+        let mut renderer = renderer(640, 480)?;
+        let background = quad(bounds(0., 0., 640., 480.), gpui::green());
+        keep_frame(&mut renderer, &scene([background]))?;
+
+        for page in 0..2 {
+            let mut grid = Scene::default();
+            grid.insert_primitive(quad(bounds(0., 0., 640., 480.), gpui::green()));
+            for i in 0..100 {
+                let tile = insert_image(
+                    &renderer,
+                    100 * page + i,
+                    [i as u8, 0, (255 - page * 100) as u8, 255],
+                )?;
+                let bounds = bounds((i % 10 * 16) as f32, (i / 10 * 16) as f32, 16., 16.);
+                grid.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 1.0,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Default::default(),
+                });
+            }
+            grid.finish();
+            let (partial, full) = partial_and_full(&mut renderer, &grid)?;
+            assert!(partial == full);
+            assert!(renderer.core.kept_frame.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn frames_are_kept_while_little_changes() -> Result<()> {
         let mut renderer = renderer(64, 64)?;
         let make_scene = |background, dot| {
@@ -547,6 +585,140 @@ mod tests {
         resize_surface(&mut renderer, 128, 96);
         let (partial, full) = partial_and_full(&mut renderer, &red)?;
         assert!(partial == full);
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+thread_local! { static LAST_AREA: std::cell::Cell<i64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(all(feature = "bench-support", not(target_family = "wasm")))]
+impl super::WgpuHeadlessRenderer {
+    pub fn exercise_grid(total: usize, count: usize) -> anyhow::Result<()> {
+        use gpui::{
+            AtlasKey, ContentMask, ImageId, PlatformAtlas, PlatformHeadlessRenderer,
+            PolychromeSprite, RenderImageParams, ScaledPixels, point, size,
+        };
+        use std::{borrow::Cow, time::Instant};
+        let mut renderer = Self::new()?;
+        let info = renderer.context.adapter.get_info();
+        println!("adapter {} {:?}", info.name, info.device_type);
+        let width = 1920;
+        let height = 1080;
+        let extent = size(DevicePixels(width), DevicePixels(height));
+        let texture = renderer
+            .core
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("grid-surface"),
+                size: wgpu::Extent3d {
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: renderer.core.target_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&Default::default());
+        let tile_size = size(DevicePixels(64), DevicePixels(64));
+        let key = |i| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(i),
+                frame_index: 0,
+            })
+        };
+        let rect = |x: usize, y: usize, w: usize, h: usize| {
+            Bounds::new(
+                point(ScaledPixels(x as f32), ScaledPixels(y as f32)),
+                size(ScaledPixels(w as f32), ScaledPixels(h as f32)),
+            )
+        };
+        let pixels: Vec<_> = (0..128)
+            .map(|i| [i as u8, 122, 255, 255].repeat(64 * 64))
+            .collect();
+        let mut elapsed = Vec::new();
+        let mut areas = Vec::new();
+        let mut kept = 0;
+        for frame in 0..(total + 8) {
+            let mut scene = Scene::default();
+            let bg = rect(0, 0, width as usize, height as usize);
+            scene.insert_primitive(Quad {
+                bounds: bg,
+                content_mask: ContentMask { bounds: bg },
+                background: gpui::green().into(),
+                ..Default::default()
+            });
+            let start = Instant::now();
+            if frame != 0 {
+                for i in 0..count {
+                    renderer.core.atlas.remove(&key((frame - 1) * count + i));
+                }
+            }
+            for i in 0..count {
+                let pixels = &pixels[(frame + i) % 128];
+                let tile = renderer
+                    .core
+                    .atlas
+                    .get_or_insert_with(key(frame * count + i), &mut || {
+                        Ok(Some((tile_size, Cow::Borrowed(pixels.as_slice()))))
+                    })?
+                    .unwrap();
+                let b = rect(i % 10 * 64, i / 10 * 64, 64, 64);
+                scene.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 1.0,
+                    bounds: b,
+                    content_mask: ContentMask { bounds: b },
+                    corner_radii: Default::default(),
+                });
+            }
+            scene.finish();
+            renderer
+                .core
+                .render_changes(&scene, &texture, &view, wgpu::Color::BLACK)?;
+            renderer
+                .core
+                .resources
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let ns = start.elapsed().as_nanos();
+            if frame >= 8 {
+                elapsed.push(ns);
+                kept += usize::from(renderer.core.kept_frame.is_some());
+                areas.push(LAST_AREA.get());
+            }
+            if frame == total + 7 {
+                renderer.render_target = Some(super::HeadlessRenderTarget {
+                    texture: texture.clone(),
+                    view: view.clone(),
+                });
+                let result = renderer.read_image()?;
+                let full = renderer.render_scene_to_image(&scene, extent)?;
+                assert!(result == full);
+            }
+        }
+        areas.sort_unstable();
+        elapsed.sort_unstable();
+        println!(
+            "grid {count} kept {kept}/{total} pixels {} median_us {:.2} p95_us {:.2} peak_atlas {}",
+            areas[total / 2],
+            elapsed[total / 2] as f64 / 1000.,
+            elapsed[(total * 95).div_ceil(100) - 1] as f64 / 1000.,
+            renderer.core.atlas.memory_stats().peak_bytes
+        );
         Ok(())
     }
 }
