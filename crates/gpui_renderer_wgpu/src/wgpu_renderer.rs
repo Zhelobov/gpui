@@ -333,7 +333,17 @@ impl<T: Copy> CompactedInstances<T> {
         &mut self,
         source: &[T],
         regions: &[DamageRect],
-        mut visible: impl FnMut(&T, DamageRect) -> bool,
+        visible: impl FnMut(&T, DamageRect) -> bool,
+    ) {
+        self.prepare_by(source, regions, |item| item, visible);
+    }
+
+    fn prepare_by<'a, G: Copy>(
+        &mut self,
+        source: &'a [T],
+        regions: &[DamageRect],
+        mut geometry: impl FnMut(&'a T) -> G,
+        mut visible: impl FnMut(G, DamageRect) -> bool,
     ) {
         self.items.clear();
         self.blocks.clear();
@@ -341,14 +351,15 @@ impl<T: Copy> CompactedInstances<T> {
         self.tail_start = 0;
         match regions {
             [] => {}
-            &[region] => self.collect_visible(source, |item| visible(item, region)),
+            &[region] => self.collect_visible(source, |item| visible(geometry(item), region)),
             _ => self.collect_visible(source, |item| {
-                regions.iter().any(|&region| visible(item, region))
+                let mapped = geometry(item);
+                regions.iter().any(|&region| visible(mapped, region))
             }),
         }
     }
 
-    fn collect_visible(&mut self, source: &[T], mut visible: impl FnMut(&T) -> bool) {
+    fn collect_visible<'a>(&mut self, source: &'a [T], mut visible: impl FnMut(&'a T) -> bool) {
         let mut run = 0..0;
         for (index, item) in source.iter().enumerate() {
             if !visible(item) {
@@ -369,7 +380,7 @@ impl<T: Copy> CompactedInstances<T> {
         self.first = run;
     }
 
-    fn collect_tail(&mut self, source: &[T], mut visible: impl FnMut(&T) -> bool) {
+    fn collect_tail<'a>(&mut self, source: &'a [T], mut visible: impl FnMut(&'a T) -> bool) {
         for (index, group) in source.chunks(Self::BLOCK_SIZE).enumerate() {
             let before = self.items.len();
             let mut mask = 0;
@@ -504,20 +515,30 @@ impl InstanceScratch {
             .prepare(&scene.underlines, regions, |underline, region| {
                 region.intersects_clipped(underline.bounds, &underline.content_mask)
             });
-        self.monochrome_sprites
-            .prepare(&scene.monochrome_sprites, regions, |sprite, region| {
-                region.intersects_clipped(
+        let intersects =
+            |(bounds, mask), region: DamageRect| region.intersects_clipped(bounds, mask);
+        self.monochrome_sprites.prepare_by(
+            &scene.monochrome_sprites,
+            regions,
+            |sprite| {
+                (
                     sprite.transformation.transform_bounds(sprite.bounds),
                     &sprite.content_mask,
                 )
-            });
-        self.subpixel_sprites
-            .prepare(&scene.subpixel_sprites, regions, |sprite, region| {
-                region.intersects_clipped(
+            },
+            intersects,
+        );
+        self.subpixel_sprites.prepare_by(
+            &scene.subpixel_sprites,
+            regions,
+            |sprite| {
+                (
                     sprite.transformation.transform_bounds(sprite.bounds),
                     &sprite.content_mask,
                 )
-            });
+            },
+            intersects,
+        );
         self.polychrome_sprites
             .prepare(&scene.polychrome_sprites, regions, |sprite, region| {
                 region.intersects_clipped(sprite.bounds, &sprite.content_mask)
@@ -4684,6 +4705,37 @@ mod tests {
     };
     #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn each_glyph_is_mapped_once_across_visible_runs_and_gaps() {
+        let source: Vec<_> = (0_usize..259).collect();
+        let regions = [0, 64, 128, 192].map(|x| DamageRect::from_scissor((x, 0, 8, 8)));
+        let mut compacted = CompactedInstances::default();
+        for count in [4, 0, 1, 3] {
+            let mut visits = vec![0; source.len()];
+            let visible = |x: f32, region: DamageRect| x >= region.left && x < region.right;
+            compacted.prepare_by(
+                &source,
+                &regions[..count],
+                |&x| {
+                    visits[x] += 1;
+                    x as f32 + 3.75
+                },
+                visible,
+            );
+            let expected: Vec<_> = source
+                .iter()
+                .copied()
+                .filter(|&x| {
+                    regions[..count]
+                        .iter()
+                        .any(|&region| visible(x as f32 + 3.75, region))
+                })
+                .collect();
+            assert_eq!(compacted.items_or(&source), expected);
+            assert!(visits.iter().all(|&n| n == i32::from(count != 0)));
+        }
+    }
 
     #[test]
     fn compacted_batches_preserve_order_across_visibility_blocks() {
