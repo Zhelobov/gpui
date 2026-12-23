@@ -1,0 +1,109 @@
+name: Compare WGPU pipeline counts and first paint across alpha modes
+on:
+  push:
+    branches: [checks/compare-window-alpha]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      FLAGS: ''
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          sudo apt-get install -y vulkan-tools
+          XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" vulkaninfo --summary | grep -E 'deviceName|driverInfo' || true
+      - name: Build both versions with the same window and cache observers
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+          git log --oneline -3
+          for v in A B; do
+            if [[ "$v" == A ]]; then git restore --source=HEAD~2 --worktree -- "$src"; fi
+            cat startup/trace.rs >> "$src"
+            sha256sum "$src" startup/src/main.rs
+            cargo build --manifest-path startup/Cargo.toml --release --locked
+            cp startup/target/release/first-paint "$RUNNER_TEMP/$v"
+            git restore --worktree -- "$src"
+          done
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1;fi
+          git diff --exit-code
+      - name: Compare pixels and measure first paint after switching the alpha mode
+        run: |
+          python3 - <<'PY'
+          import math,os,re,statistics as st,subprocess,pathlib,filecmp
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          def measure(v,mode,write=False):
+              env=dict(os.environ)
+              if write:env['PIXELS']=str(root/('images-'+v))
+              r=subprocess.run(['/usr/bin/time','-f','rss-kB %M',root/v,mode],env=env,text=True,capture_output=True,timeout=60)
+              if r.returncode:print(r.stderr[-1300:]);r.check_returncode()
+              first,second,previous,total=map(int,re.search(r'alpha '+mode+r' (\d+) (\d+) (\d+) (\d+)',r.stdout).groups())
+              peak=int(re.search(r'rss-kB (\d+)',r.stderr)[1])
+              print(v,mode,first,second,previous,total,peak,flush=True)
+              return dict(first=first/1e6,second=second/1e6,previous=previous,total=total,peak=peak/1024)
+          modes=['panel','solid','blend','same']
+          for v in 'AB':
+              (root/('images-'+v)).mkdir()
+              for mode in modes:measure(v,mode,True)
+          a,b=root/'images-A',root/'images-B'
+          files=sorted(p.name for p in a.glob('*.bgra'))
+          assert len(files)==8
+          for f in files:
+              assert (a/f).stat().st_size==384*256*4
+              assert filecmp.cmp(a/f,b/f,shallow=False),f
+          print('exact frames',len(files))
+          for mode in modes:
+              for v in 'BA':measure(v,mode)
+          data={k:{'A':[],'B':[]} for k in modes}
+          for i in range(24):
+              for mode in modes[i%4:]+modes[:i%4]:
+                  for v in ('AB' if i%2==0 else 'BA'):data[mode][v].append(measure(v,mode))
+          for mode in modes:
+              for k in data[mode]['A'][0]:
+                  a,b=([r[k] for r in data[mode][v]] for v in 'AB')
+                  x,y=map(st.median,[a,b])
+                  print('compare',mode,k,round(x,3),round(y,3),round((y/x-1)*100,2) if x else 'n/a','wins',sum(aa>bb for aa,bb in zip(a,b)))
+                  if k=='second':
+                      x,y=[sorted(l)[math.ceil(.95*len(l))-1] for l in [a,b]]
+                      print('compare',mode,k,'p95',round(x,3),round(y,3),round((y/x-1)*100,2))
+          PY
+      - name: Run WGPU tests
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          cargo test --release --locked -p gpui_renderer_wgpu --lib -- --test-threads=1
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked -p gpui_renderer_wgpu --target wasm32-unknown-unknown

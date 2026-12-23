@@ -1,0 +1,10 @@
+[package]
+name = "first-paint"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+gpui = { path = "../crates/gpui", features = ["bench-support"] }
+gpui_renderer_wgpu = { path = "../crates/gpui_renderer_wgpu", features = ["bench-support"] }
