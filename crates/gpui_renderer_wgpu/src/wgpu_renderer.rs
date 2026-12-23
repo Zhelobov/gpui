@@ -7188,13 +7188,14 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert!(expected.1.is_some() && expected.2.is_some());
         assert!(render(&mut second)? == expected);
 
-        // Pipelines for another alpha mode differ, and the first ones are found again.
         let format = second.core.target_format;
         let alpha_mode = second.core.resources.pipelines.alpha_mode;
         second
             .core
             .rebuild_pipelines(format, wgpu::CompositeAlphaMode::PreMultiplied);
-        assert_ne!(render(&mut second)?.1, expected.1);
+        let alternate = render(&mut second)?;
+        assert_ne!(alternate.1, expected.1);
+        assert_eq!(alternate.2, expected.2);
         second.core.rebuild_pipelines(format, alpha_mode);
         assert!(render(&mut second)? == expected);
         Ok(())
