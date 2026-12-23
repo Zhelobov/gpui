@@ -1163,6 +1163,7 @@ struct ShelfStripSlot {
 
 struct ShelfUploadStaging {
     slots: [ShelfStripSlot; OPEN_SHELF_SLOTS],
+    reserved_slots: usize,
     bytes: Vec<u8>,
     used_len: usize,
     frame_peak_bytes: usize,
@@ -1174,6 +1175,7 @@ impl Default for ShelfUploadStaging {
     fn default() -> Self {
         Self {
             slots: [ShelfStripSlot::default(); OPEN_SHELF_SLOTS],
+            reserved_slots: 0,
             bytes: Vec::new(),
             used_len: 0,
             frame_peak_bytes: 0,
@@ -1198,7 +1200,7 @@ impl ShelfUploadStaging {
         queue: &wgpu::Queue,
         pending_upload_padding_bytes: &mut usize,
     ) {
-        for slot_index in 0..OPEN_SHELF_SLOTS {
+        for slot_index in 0..self.reserved_slots {
             if self.slots[slot_index]
                 .active
                 .is_some_and(|active| active.overlaps_shelf_box(id, bounds, shelf_height))
@@ -1212,7 +1214,7 @@ impl ShelfUploadStaging {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
 
-        if let Some(slot_index) = self.slots.iter().position(|slot| {
+        if let Some(slot_index) = self.slots[..self.reserved_slots].iter().position(|slot| {
             slot.active
                 .is_some_and(|active| active.can_append(id, bounds, shelf_height, row_bytes))
         }) {
@@ -1259,10 +1261,11 @@ impl ShelfUploadStaging {
         }
 
         let needed_len = (shelf_height.0 as usize).saturating_mul(pitch);
-        let slot_index = if let Some(predecessor_index) = self.slots.iter().position(|slot| {
-            slot.active
-                .is_some_and(|active| active.follows_on_same_shelf(id, bounds, shelf_height))
-        }) {
+        let slot_index = if let Some(predecessor_index) =
+            self.slots[..self.reserved_slots].iter().position(|slot| {
+                slot.active
+                    .is_some_and(|active| active.follows_on_same_shelf(id, bounds, shelf_height))
+            }) {
             self.flush_slot(predecessor_index, storage, queue);
             predecessor_index
         } else {
@@ -1378,19 +1381,22 @@ impl ShelfUploadStaging {
         }
         self.used_len = new_used;
         self.frame_peak_bytes = self.frame_peak_bytes.max(new_used);
+        self.reserved_slots = self.reserved_slots.max(slot_index + 1);
         self.slots[slot_index].buffer_offset = offset;
         self.slots[slot_index].reserved_len = needed_len;
         slot_index
     }
 
     fn has_active_slots(&self) -> bool {
-        self.slots.iter().any(|slot| slot.active.is_some())
+        self.slots[..self.reserved_slots]
+            .iter()
+            .any(|slot| slot.active.is_some())
     }
 
     fn discard(&mut self, id: AtlasTextureId) -> (usize, usize) {
         let mut uploaded = 0usize;
         let mut padding = 0usize;
-        for slot in &mut self.slots {
+        for slot in &mut self.slots[..self.reserved_slots] {
             if let Some(active) = slot.active
                 && active.texture_id == id
             {
@@ -1408,7 +1414,7 @@ impl ShelfUploadStaging {
         storage: &WgpuAtlasStorage,
         queue: &wgpu::Queue,
     ) {
-        for slot_index in 0..OPEN_SHELF_SLOTS {
+        for slot_index in 0..self.reserved_slots {
             if self.slots[slot_index]
                 .active
                 .is_some_and(|active| active.texture_id == id)
@@ -1419,7 +1425,7 @@ impl ShelfUploadStaging {
     }
 
     fn flush_all(&mut self, storage: &WgpuAtlasStorage, queue: &wgpu::Queue) {
-        for slot_index in 0..OPEN_SHELF_SLOTS {
+        for slot_index in 0..self.reserved_slots {
             if self.slots[slot_index].active.is_some() {
                 self.flush_slot(slot_index, storage, queue);
             }
@@ -1445,7 +1451,8 @@ impl ShelfUploadStaging {
     }
 
     fn clear(&mut self) {
-        self.slots = [ShelfStripSlot::default(); OPEN_SHELF_SLOTS];
+        self.slots[..self.reserved_slots].fill(ShelfStripSlot::default());
+        self.reserved_slots = 0;
         self.used_len = 0;
     }
 
@@ -3435,6 +3442,39 @@ mod tests {
             let _ = fillers;
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn upload_slots_stay_reserved_until_submission_and_restart_at_one() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let stage = |height| {
+            let size = Size {
+                width: DevicePixels(12),
+                height: DevicePixels(height),
+            };
+            atlas.state.borrow_mut().backend.insert(
+                AtlasTextureKind::Monochrome,
+                false,
+                size,
+                &vec![0x80; 12 * height as usize],
+            )
+        };
+        let reserved = || atlas.state.borrow().backend.shelf_strips.reserved_slots;
+        let a = stage(12)?;
+        let b = stage(24)?;
+        assert_eq!(reserved(), 2);
+        atlas.state.borrow_mut().backend.remove(a);
+        atlas.state.borrow_mut().backend.remove(b);
+        assert_eq!(reserved(), 2);
+        stage(12)?;
+        reset_test_write_calls();
+        atlas.before_frame();
+        assert_eq!(take_test_write_calls(), 1);
+        assert_eq!(reserved(), 0);
+        stage(12)?;
+        assert_eq!(reserved(), 1);
         Ok(())
     }
 
