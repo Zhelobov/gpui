@@ -1,0 +1,107 @@
+name: Compare Metal snapshot retention across consecutive window sizes and idle frames
+on:
+  push:
+    branches: [checks/metal-snapshot-idle]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            flags="--features gpui_renderer_metal/runtime_shaders"
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+
+      - name: Compare both renderers with identical scenes
+        run: |
+          set -euo pipefail
+          git log --oneline -3
+          src=crates/gpui_renderer_metal/src/metal_renderer/effect.rs
+          for v in A B; do
+            git restore --worktree -- "$src" crates/gpui_renderer_metal/src/metal_renderer.rs
+            if [[ "$v" == A ]]; then git restore --source HEAD~2 --worktree -- "$src" crates/gpui_renderer_metal/src/metal_renderer.rs; fi
+            cat startup/measure.rs >> "$src"
+            cargo build --manifest-path startup/Cargo.toml --locked --release $FLAGS
+            cp startup/target/release/renderer-startup "$RUNNER_TEMP/$v"
+          done
+          git restore --worktree -- "$src" crates/gpui_renderer_metal/src/metal_renderer.rs
+          git diff --exit-code
+          python3 -u - <<'PY'
+          import subprocess,os,re,statistics as st
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          cases=["plain","close","steady","resize","toggle"]
+          def measure(v,mode,n,check=False):
+              env=dict(os.environ)
+              if check:env['ALL_PIXELS']='1'
+              p=subprocess.run(['/usr/bin/time','-l',str(root/v),mode,str(n)],text=True,env=env,capture_output=True,timeout=140)
+              if p.returncode:print(p.stderr[-1200:]);p.check_returncode()
+              s=next(l for l in p.stdout.splitlines() if l.startswith('effect '))
+              if check:print(v,s)
+              vals=list(map(int,s.split()[3:]))
+              vals.append(int(re.search(r'(\d+)\s+maximum resident set size',p.stderr)[1]))
+              return vals
+          for n in [8,32]:
+              for case in cases:
+                  for v in 'AB':measure(v,case,n,True)
+          for case in cases:
+              trials=[]
+              for i in range(8):
+                  t={v:measure(v,case,32) for v in ('AB' if i%2==0 else 'BA')}
+                  trials.append(t)
+              for idx,label in enumerate(['count','bytes','device','max_device','median_ns','p95_ns','rss']):
+                  a,b=([t[v][idx] for t in trials] for v in 'AB')
+                  x,y=map(st.median,[a,b])
+                  print('compare',case,label,x,y,round((y/x-1)*100,2) if x else 'n/a','wins',sum(aa>bb for aa,bb in zip(a,b)))
+          PY
+      - name: Confirm that the snapshot test catches the original idle retention
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer.rs
+          git restore --worktree -- crates/gpui_renderer_metal/src/metal_renderer/effect.rs
+          git restore --source HEAD~2 --worktree -- "$src"
+          if cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib only_frame_copies_used_by_the_latest_scene_survive > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'only_frame_copies_used_by_the_latest_scene_survive ... FAILED' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$src"
+      - name: Run renderer tests and build for iOS simulator
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui_renderer_metal/src/metal_renderer/effect.rs crates/gpui_renderer_metal/src/metal_renderer.rs
+          git diff --exit-code
+          cargo test --release --locked -p gpui_renderer_metal $FLAGS --lib -- --test-threads=1
+          rustup target add aarch64-apple-ios-sim
+          cargo check --locked -p gpui_renderer_metal --target aarch64-apple-ios-sim --features runtime_shaders
