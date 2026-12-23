@@ -428,6 +428,15 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
         return;
     }
 
+    if let Some(changes) = isolated_replacements(before, after) {
+        for frame in [before, after] {
+            for &index in &changes {
+                add(frame[index].region);
+            }
+        }
+        return;
+    }
+
     let mut pairs = matches(before, after);
     let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
         pairs.as_slice()
@@ -436,6 +445,32 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
     };
     emit_gaps(before, kept.iter().map(|pair| pair.0), &mut add);
     emit_gaps(after, kept.iter().map(|pair| pair.1), &mut add);
+}
+
+fn isolated_replacements(
+    before: &[Painted],
+    after: &[Painted],
+) -> Option<SmallVec<[usize; MAX_DAMAGE_REGIONS / 2]>> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut changes = SmallVec::<[usize; MAX_DAMAGE_REGIONS / 2]>::new();
+    for (index, (old, new)) in before.iter().zip(after).enumerate() {
+        if old.key != new.key {
+            if changes.len() == changes.inline_size() {
+                return None;
+            }
+            changes.push(index);
+        }
+    }
+    for &index in &changes {
+        if before.iter().any(|old| old.key == after[index].key)
+            || after.iter().any(|new| new.key == before[index].key)
+        {
+            return None;
+        }
+    }
+    Some(changes)
 }
 
 fn emit_gaps(
@@ -875,6 +910,29 @@ mod tests {
                 .bounds,
             region(19, 9, 53, 21)
         );
+    }
+
+    #[test]
+    fn isolated_edits_leave_repeated_neighbors_in_paint_order() {
+        let painted = |key| Painted {
+            key,
+            region: region(key as i32, 0, key as i32 + 1, 1),
+        };
+        let before = [1, 7, 7, 2, 7, 7, 3].map(painted);
+        let mut after = [4, 7, 7, 5, 7, 7, 6].map(painted);
+        assert_eq!(
+            isolated_replacements(&before, &after).unwrap().as_slice(),
+            &[0, 3, 6]
+        );
+        let mut changed = Vec::new();
+        changed_primitives(&before, &after, |area| changed.push(area.left));
+        assert_eq!(changed, [1, 2, 3, 4, 5, 6]);
+        after[0] = painted(7);
+        assert!(isolated_replacements(&before, &after).is_none());
+        assert!(isolated_replacements(&after, &before).is_none());
+        after[0] = before[6];
+        assert!(isolated_replacements(&before, &after).is_none());
+        assert!(isolated_replacements(&before, &after[1..]).is_none());
     }
 
     #[test]
