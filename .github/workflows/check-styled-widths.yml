@@ -1,0 +1,43 @@
+name: Confirm independent copies of styled inputs
+on:
+  push:
+    branches: [checks/shared-styles]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      PROPTEST_CASES: '384'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+      - name: Identify the target and toolchain
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then sw_vers; fi
+          uname -sm
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          git rev-parse HEAD
+      - name: Check the independent copies and allocation accounting
+        shell: bash
+        run: |
+          if cargo test --locked -p gpui --lib -- styled_widths_ --test-threads=1 > old.log 2>&1; then
+            tail -15 old.log
+            exit 1
+          fi
+          tail -32 old.log
+          grep -q 'styled_widths_share_text_and_runs_with_the_shaped_line .* FAILED' old.log
+          grep -q 'styled_widths_pay_for_the_input_once_until_the_last_wrap_leaves .* FAILED' old.log

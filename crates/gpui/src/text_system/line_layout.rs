@@ -7526,6 +7526,85 @@ mod tests {
     }
 
     #[test]
+    fn styled_widths_share_text_and_runs_with_the_shaped_line() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let text = "one two three four ".repeat(4);
+        let mut runs = std::array::from_fn::<_, 4, _>(|i| FontRun {
+            len: text.len() / 4,
+            font_id: FontId(i % 2),
+        });
+        let wrap = |runs: &[FontRun], width| {
+            cache.layout_wrapped_line(text.as_str(), px(14.), runs, Some(px(width)), None)
+        };
+        let narrow = wrap(&runs, 50.);
+        let wide = wrap(&runs, 150.);
+        assert!(Arc::ptr_eq(
+            &narrow.unwrapped_layout,
+            &wide.unwrapped_layout
+        ));
+        {
+            let state = cache.state.borrow();
+            let source = state.lines.entries.keys().next().unwrap();
+            assert_eq!(state.wrapped_lines.entries.len(), 2);
+            for key in state.wrapped_lines.entries.keys() {
+                assert_eq!(key.text.as_ptr(), source.text.as_ptr());
+                assert_eq!(
+                    key.as_cache_key_ref().runs.as_ptr(),
+                    source.as_cache_key_ref().runs.as_ptr()
+                );
+            }
+        }
+        let same = runs;
+        assert!(Arc::ptr_eq(&wide, &wrap(&same, 150.)));
+        runs[3].font_id = FontId(2);
+        let other = wrap(&runs, 150.);
+        assert!(!Arc::ptr_eq(
+            &wide.unwrapped_layout,
+            &other.unwrapped_layout
+        ));
+    }
+
+    #[test]
+    fn styled_widths_pay_for_the_input_once_until_the_last_wrap_leaves() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let text = "text ".repeat(24);
+        let runs = std::array::from_fn::<_, 24, _>(|i| FontRun {
+            len: 5,
+            font_id: FontId(i % 2),
+        });
+        let line = cache.layout_line(text.as_str(), px(14.), &runs, None);
+        let source = cache.state.borrow().retained_bytes;
+        let glyph_count = line.runs.iter().map(|run| run.glyphs.len()).sum();
+        let entry = arc_bytes::<CacheKey>() + size_of::<(Arc<CacheKey>, CachedLine)>();
+        assert_eq!(
+            source,
+            entry
+                + text.len()
+                + 2 * size_of::<usize>()
+                + std::mem::size_of_val(&runs)
+                + layout_bytes(&line)
+                + WrapPlan::max_heap_bytes(glyph_count)
+        );
+        drop(line);
+        let wrap =
+            |width| cache.layout_wrapped_line(text.as_str(), px(14.), &runs, Some(px(width)), None);
+        let per_width = arc_bytes::<CacheKey>()
+            + size_of::<(Arc<CacheKey>, CachedWrap)>()
+            + arc_bytes::<WrappedLineLayout>();
+        let first = wrap(5000.);
+        let second = wrap(6000.);
+        assert!(first.wrap_boundaries.is_empty() && second.wrap_boundaries.is_empty());
+        assert_eq!(cache.state.borrow().retained_bytes, source + 2 * per_width);
+        cache.finish_frame();
+        drop(first);
+        cache.finish_frame();
+        assert_eq!(cache.state.borrow().retained_bytes, source + per_width);
+        drop(second);
+        cache.finish_frame();
+        assert_eq!(cache.state.borrow().retained_bytes, 0);
+    }
+
+    #[test]
     fn wrap_plan_is_lazy_and_shared_across_widths_and_frames() {
         let short_text = "one café two three four";
         let long_text = short_text.repeat(4);
