@@ -1,0 +1,38 @@
+name: Check multiple compatible WGPU windows on a Microsoft Windows runner
+on:
+  push:
+    branches: [checks/wgpu-pipeline-windows]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the runner
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+          Get-CimInstance Win32_VideoController | Select-Object Name
+          git log --oneline -3
+      - name: Validate GPU pipeline reuse and lazy compilation
+        run: |
+          cargo test --release --locked -p gpui_renderer_wgpu --lib compatible_windows_reuse -- --test-threads=1
+          if ($LASTEXITCODE) {throw 'pipeline sharing test failed'}
+          cargo test --release --locked -p gpui_renderer_wgpu --lib wgpu_pipelines_compile_lazily -- --test-threads=1
+          if ($LASTEXITCODE) {throw 'lazy compilation test failed'}
+          cargo test --release --locked -p gpui_renderer_wgpu --lib -- --test-threads=1
+          if ($LASTEXITCODE) {throw 'WGPU tests failed'}
