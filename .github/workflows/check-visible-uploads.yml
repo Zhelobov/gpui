@@ -1,0 +1,35 @@
+name: Check WGPU instance uploads
+on:
+  push:
+    branches: [checks/visible-uploads]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, macos-26-intel]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+      - name: Identify the target and toolchain
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then sw_vers; fi
+          uname -sm
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          git rev-parse HEAD
+      - name: Check full and partial redraws
+        run: |
+          cargo test --locked -p gpui_renderer_wgpu --lib -- wgpu_renderer::tests:: --test-threads=1 --skip failed_ --skip _error --skip exceeds --skip bad_shader --skip too_large --skip after_device_loss
