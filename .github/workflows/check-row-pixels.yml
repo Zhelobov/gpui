@@ -1,0 +1,101 @@
+name: Check clipped and overlapping text rows on Vulkan
+on:
+  push:
+    branches: [checks/direct-row-frames-linux-d]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      FLAGS: ''
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          sudo apt-get install -y vulkan-tools
+          XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg" vulkaninfo --summary | grep -E 'deviceName|driverInfo' || true
+      - name: Build both versions with the same text and image atlas
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene.rs
+          git log --oneline -3
+          for v in A B; do
+            if [[ "$v" == A ]]; then git restore --source=HEAD~2 --worktree -- "$src"; fi
+            shasum -a 256 "$src" startup/src/main.rs
+            cargo build --manifest-path startup/Cargo.toml --release --locked $FLAGS
+            cp startup/target/release/panel-check "$RUNNER_TEMP/$v"
+            git restore --worktree -- "$src"
+          done
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1;fi
+          git diff --exit-code
+      - name: Verify the two sets of BGRA frames
+        run: |
+          python3 - <<'PY'
+          import filecmp,os,pathlib,subprocess
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          for v in 'AB':
+              out=root/('frames-'+v)
+              out.mkdir()
+              subprocess.run([root/v,'pixels'],check=True,cwd=out,timeout=195)
+          a,b=root/'frames-A',root/'frames-B'
+          names=sorted(p.name for p in a.glob('*.bgra'))
+          assert len(names)==32 and names==sorted(p.name for p in b.glob('*.bgra'))
+          assert not filecmp.cmp(a/'nested-0.bgra',a/'nested-7.bgra',shallow=False)
+          for name in names:assert filecmp.cmp(a/name,b/name,shallow=False),name
+          print('exact frames',len(names))
+          PY
+      - name: Check GPUI including direct and recorded primitives
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          cargo test --release --locked -p gpui --lib -- --test-threads=1
+      - name: Check that replacing the union with the last glyph fails
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('crates/gpui/src/scene.rs')
+          src=p.read_text()
+          i=src.index('fn try_insert_primitive(')
+          j=src.index('union_bounds(&layer.bounds, &clipped_bounds)',i)
+          src=src[:j]+src[j:].replace('union_bounds(&layer.bounds, &clipped_bounds)','clipped_bounds',1)
+          p.write_text(src)
+          PY
+          if cargo test --release --locked -p gpui --lib text_layer_bounds_only_include > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'text_layer_bounds_only_include_its_visible_glyphs_after_transform ... FAILED' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$src"
+          git diff --exit-code
