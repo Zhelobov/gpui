@@ -1,0 +1,88 @@
+name: Check WGPU avatar page capacity, pixels and scroll cost
+on:
+  push:
+    branches: [checks/compact-avatar-pages]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Compile both versions with identical churn and rendered upload fixtures
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_wgpu/src/wgpu_atlas.rs
+          git show b6166c3f12577aa2f18cd108b5480cb71927a90e:$src > "$src"
+          for version in A B; do
+            if [[ "$version" == B ]]; then git restore --worktree -- "$src"; fi
+            sha256sum "$src" crates/gpui_renderer_wgpu/benches/atlas_churn.rs crates/gpui_platform/benches/atlas_upload.rs
+            for bench in atlas_churn atlas_upload; do
+              crate=gpui_renderer_wgpu
+              if [[ "$bench" == atlas_upload ]]; then crate=gpui_platform; fi
+              cargo bench --locked -p "$crate" --features bench-support --bench "$bench" --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
+              binary=$(jq -r --arg name "$bench" 'select(.target.name==$name and .executable!=null) | .executable' "$RUNNER_TEMP/build")
+              cp "$binary" "$RUNNER_TEMP/$version-$bench"
+              sha256sum "$RUNNER_TEMP/$version-$bench"
+            done
+          done
+          git diff --exit-code
+          if cmp -s "$RUNNER_TEMP/A-atlas_churn" "$RUNNER_TEMP/B-atlas_churn"; then exit 1; fi
+      - name: Check pixel readback, alpha, cache identity, churn and slow scroll
+        run: |
+          set -euo pipefail
+          for version in A B; do
+            timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_upload" --test
+            timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_upload" --bench --quick --noplot '48x48_128|64x64_100'
+            for pass in smoke pilot; do
+              timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn" --small-avatars
+              timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn"
+            done
+          done
+      - name: Alternate controls and candidates on the same host
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4; do
+            if (( i % 2 )); then order="A B"; else order="B A"; fi
+            for version in $order; do
+              echo "pair $i build $version"
+              /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn" --small-avatars
+              /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn"
+            done
+          done
+      - name: Exercise atlas lifetime, page boundaries and edge tests
+        if: success() || failure()
+        run: |
+          git diff --exit-code
+          cargo test --locked --release -p gpui_renderer_wgpu --lib atlas -- --test-threads=1
