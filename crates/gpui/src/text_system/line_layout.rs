@@ -2433,6 +2433,14 @@ impl<'a> VisualRow<'a> {
         })
     }
 
+    fn may_intersect(self, range: Range<usize>) -> bool {
+        self.runs_with_monotonicity().any(|(_, glyphs, monotonic)| {
+            let first = glyphs[0].index;
+            let last = glyphs[glyphs.len() - 1].index;
+            !monotonic || (first.min(last) < range.end && first.max(last) >= range.start)
+        })
+    }
+
     pub(super) fn runs_with_position_order(
         self,
     ) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph], bool)> {
@@ -3554,10 +3562,16 @@ impl<'a> PlacedLine<'a> {
 
     fn selection_bounds_general(self, range_start: usize, range_end: usize) -> Vec<Bounds<Pixels>> {
         let mut fragments = Vec::new();
+        let wrapped = !self.boundaries.is_empty();
+        let partial = range_start > 0 || range_end < self.layout.len;
+        let mut indices = None;
         for placed in self.rows() {
+            if wrapped && partial && !placed.row.may_intersect(range_start..range_end) {
+                continue;
+            }
             let mut prev_index = None;
             let mut order = GlyphIndexOrder::Constant;
-            let mut seen: Option<SeenClusterIndices> = None;
+            let mut seen: Option<&mut SeenClusterIndices> = None;
             let mut prev_cluster: Option<(usize, Pixels)> = None;
             let mut span: Option<(Pixels, Pixels, usize)> = None;
             let mut seen_glyph_count = 0usize;
@@ -3604,7 +3618,10 @@ impl<'a> PlacedLine<'a> {
                     {
                         order = order.combine(GlyphIndexOrder::between(last, index));
                         if order == GlyphIndexOrder::Unordered {
-                            let mut bits = SeenClusterIndices::new(self.layout.len);
+                            let bits = indices.get_or_insert_with(|| {
+                                SeenClusterIndices::new(self.layout.len, wrapped)
+                            });
+                            bits.clear();
                             let mut remaining = seen_glyph_count;
                             'backfill: for (_, prev_glyphs) in placed.row.runs() {
                                 for prev_glyph in prev_glyphs {
@@ -3756,18 +3773,24 @@ fn selection_bounds_rtl_row(
     ))
 }
 
-enum SeenClusterIndices {
-    Stack([u64; 128]),
-    Heap(Vec<u64>),
+struct SeenClusterIndices {
+    words: SmallVec<[u64; 128]>,
+    touched: Option<SmallVec<[usize; 8]>>,
 }
 
 impl SeenClusterIndices {
-    fn new(max_index: usize) -> Self {
-        let words = (max_index >> 6) + 1;
-        if words <= 128 {
-            Self::Stack([0u64; 128])
-        } else {
-            Self::Heap(vec![0u64; words])
+    fn new(max_index: usize, wrapped: bool) -> Self {
+        Self {
+            words: SmallVec::from_elem(0, (max_index >> 6) + 1),
+            touched: wrapped.then(SmallVec::new),
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(touched) = &mut self.touched {
+            for word in touched.drain(..) {
+                self.words[word] = 0;
+            }
         }
     }
 
@@ -3775,30 +3798,19 @@ impl SeenClusterIndices {
     fn insert(&mut self, index: usize) -> bool {
         let word_ix = index >> 6;
         let bit = 1u64 << (index & 63);
-        let words = match self {
-            Self::Stack(buf) if word_ix < buf.len() => buf.as_mut_slice(),
-            Self::Stack(buf) => {
-                let mut vec = Vec::with_capacity(word_ix + 1);
-                vec.extend_from_slice(buf);
-                vec.resize(word_ix + 1, 0);
-                *self = Self::Heap(vec);
-                let Self::Heap(vec) = self else {
-                    unreachable!()
-                };
-                vec.as_mut_slice()
-            }
-            Self::Heap(vec) => {
-                if word_ix >= vec.len() {
-                    vec.resize(word_ix + 1, 0);
-                }
-                vec.as_mut_slice()
-            }
-        };
-        let prev = words[word_ix];
-        if prev & bit != 0 {
+        if word_ix >= self.words.len() {
+            self.words.resize(word_ix + 1, 0);
+        }
+        let word = &mut self.words[word_ix];
+        if *word & bit != 0 {
             return false;
         }
-        words[word_ix] = prev | bit;
+        if *word == 0
+            && let Some(touched) = &mut self.touched
+        {
+            touched.push(word_ix);
+        }
+        *word |= bit;
         true
     }
 }
@@ -10017,6 +10029,61 @@ mod tests {
     }
 
     #[test]
+    fn mixed_selection_tracks_repeated_indices_separately_on_each_row() {
+        let run = |start: usize, indices: &[usize]| ShapedRun {
+            font_id: FontId(0),
+            glyphs: ShapedGlyphs::from_vec(
+                indices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &index)| glyph_at(((start + i) * 10) as f32, index))
+                    .collect(),
+            ),
+        };
+        let layout = LineLayout {
+            font_size: px(16.),
+            width: px(150.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![
+                run(0, &[0, 9000, 64, 9000, 128]),
+                run(5, &[]),
+                run(5, &[16, 128, 64, 64, 9000, 128, 129]),
+                run(12, &[9999, 9000, 128]),
+            ],
+            len: 10000,
+        };
+        let boundaries = [
+            WrapBoundary {
+                run_ix: 2,
+                glyph_ix: 0,
+            },
+            WrapBoundary {
+                run_ix: 3,
+                glyph_ix: 0,
+            },
+        ];
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            let placed = PlacedLine::new(&layout, &boundaries, px(18.), align, px(100.))
+                .at(point(px(7.), px(4.)));
+            for range in [
+                0..10000,
+                64..65,
+                9000..9001,
+                128..130,
+                129..9000,
+                9999..10001,
+            ] {
+                assert_eq!(
+                    placed.selection_bounds(range.clone()),
+                    reference_selection_bounds(placed, range.clone()),
+                    "selection mismatch for {range:?}, {align:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn selection_bounds_fast_paths_match_reference_across_ltr_rtl_and_mixed() {
         // Multi-run LTR with empty run, multi-glyph cluster, and gaps (ligatures).
         let ltr_layout = LineLayout {
@@ -10127,7 +10194,6 @@ mod tests {
             len: 10,
         };
 
-        // Large mixed line (> 8192 bytes) to exercise SeenClusterIndices::Heap promotion.
         let large_mixed_layout = LineLayout {
             font_size: px(16.),
             width: px(80.),
