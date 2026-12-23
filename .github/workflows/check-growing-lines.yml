@@ -1,4 +1,4 @@
-name: Check the growing line and layout replay benchmarks together
+name: Compare Core Text with both implementations of the glyph join
 on:
   push:
     branches: [checks/growing-replay]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [ubuntu-24.04, macos-26-intel]
+        host: [macos-26-intel]
     runs-on: ${{ matrix.host }}
     timeout-minutes: 55
     env:
@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
+          fetch-depth: 3
       - uses: ./.github/actions/linux-deps
         if: runner.os == 'Linux'
       - name: Identify the target and toolchain
@@ -31,29 +32,39 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal
           rustc --version
           git rev-parse HEAD
-      - name: Check the prefix, its join and the cache
+      - name: Build once per implementation and run the same thirteen cases
         shell: bash
         run: |
-          opts=()
-          if [[ "$RUNNER_OS" == macOS ]]; then opts=(--features gpui_platform/runtime_shaders); fi
-          cargo test --locked -p gpui "${opts[@]}" --lib -- text_system::line_layout::tests cached_view --test-threads=1
-      - name: Check growing paragraphs, mixed scripts, replay and redraw
-        shell: bash
-        timeout-minutes: 12
-        run: |
-          features=bench-support
-          if [[ "$RUNNER_OS" == macOS ]]; then features=bench-support,runtime_shaders; fi
+          git rev-parse HEAD~2
+          test "$(git rev-parse HEAD~2)" = "9a0180d5b7bfb845af51d04361c0b8d86fcc76e9"
+          source=crates/gpui/src/text_system/line_layout.rs
+          features=bench-support,runtime_shaders
           cargo tree --locked -p gpui_platform -e normal,build,dev,features --features "$features" > "$RUNNER_TEMP/bench-tree"
           if grep -F 'feature "test-support"' "$RUNNER_TEMP/bench-tree"; then exit 1; fi
-          cargo bench --profile dev --locked -p gpui_platform --features "$features" --bench line_layout --no-run
-          python3 - "$features" <<'PY'
+          errors=0
+          for rev in HEAD~2 HEAD; do
+            git restore --source="$rev" --worktree -- "$source"
+            echo "Layout from $rev"
+            git hash-object "$source" crates/gpui_platform/benches/line_layout.rs
+            cargo bench --profile dev --locked -p gpui_platform --features "$features" --bench line_layout --no-run
+            python3 - "$features" <<'PY' || errors=1
           import subprocess,sys
-          subprocess.run(["cargo","bench","--profile","dev","--locked","-p","gpui_platform","--features",sys.argv[1],"--bench","line_layout","--","--test","(LineLayout/(growing|mixed_scripts)|LayoutReplay/(replay|redraw))"],timeout=235,check=True)
+          failed=False
+          for group in ["LineLayout/growing","LayoutReplay/(replay|redraw)","LineLayout/mixed_scripts"]:
+              print(group,flush=True)
+              try:
+                  result=subprocess.run(["cargo","bench","--profile","dev","--locked","-p","gpui_platform","--features",sys.argv[1],"--bench","line_layout","--","--test",group],timeout=235)
+                  failed |= result.returncode != 0
+              except subprocess.TimeoutExpired:
+                  print('timeout after 235s',group,flush=True)
+                  failed=True
+          sys.exit(int(failed))
           PY
+          done
+          exit "$errors"
       - name: Check the real text backend
         if: always() && !cancelled()
         shell: bash
         run: |
-          features=test-support
-          if [[ "$RUNNER_OS" == macOS ]]; then features=test-support,runtime_shaders; fi
-          cargo test --locked -p gpui_platform --features "$features" --test text_system -- --test-threads=1
+          git restore --source=HEAD --worktree -- crates/gpui/src/text_system/line_layout.rs
+          cargo test --locked -p gpui_platform --features test-support,runtime_shaders --test text_system -- --test-threads=1
