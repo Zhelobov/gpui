@@ -1,0 +1,45 @@
+name: Compare rotating and scaled sprites against full draws on Direct3D
+on:
+  push:
+    branches: [checks/sprite-motion-windows]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the runner
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+          Get-CimInstance Win32_VideoController | Select-Object Name
+          git log --oneline -3
+      - name: Reproduce loss of the corner marker
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene/damage.rs
+          git restore --source=HEAD~2 --worktree -- "$src"
+          if cargo test --release --locked -p gpui_renderer_d3d11 --lib rotated_sprite_motion_preserves > "$RUNNER_TEMP/red" 2>&1; then exit 1; fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'partial redraw lost the marker' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$src"
+      - name: Test full and partial Direct3D redraws and frame damage
+        run: |
+          cargo test --release --locked -p gpui_renderer_d3d11 --lib -- --test-threads=1
+          if ($LASTEXITCODE) {throw 'Direct3D tests failed'}
+          cargo test --release --locked -p gpui --lib scene::damage::tests:: -- --test-threads=1
