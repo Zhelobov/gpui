@@ -1,0 +1,46 @@
+name: Check mixed row directions against the original code
+on:
+  push:
+    branches: [checks/row-directions]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      PROPTEST_CASES: '384'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+      - name: Identify the target and toolchain
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then sw_vers; fi
+          uname -sm
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          git rev-parse HEAD
+      - name: Check the baseline and a changed neighbor decision
+        shell: bash
+        run: |
+          file=crates/gpui/src/text_system/line_layout.rs
+          cargo test --locked -p gpui --lib -- row_directions_use_ --test-threads=1
+          sed -i 's/if decrease_continues {/if !decrease_continues {/' "$file"
+          if cargo test --locked -p gpui --lib -- row_directions_use_ --test-threads=1 > control.log 2>&1; then
+            tail -16 control.log
+            exit 1
+          fi
+          tail -32 control.log
+          grep -q 'row_directions_use_the_first_cluster_at_an_offset .* FAILED' control.log
+          git restore --worktree -- "$file"

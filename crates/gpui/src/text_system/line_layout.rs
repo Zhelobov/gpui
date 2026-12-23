@@ -6169,6 +6169,68 @@ mod tests {
     }
 
     #[test]
+    fn row_directions_use_the_first_cluster_at_an_offset() {
+        for indices in [&[0, 3, 2, 1][..], &[0, 3, 2, 3, 1]] {
+            let layout = wrap_fixture("abcd", indices, 10., None);
+            assert_eq!(layout.source_breaks().collect_vec(), [1, 2, 3]);
+            let painted = layout
+                .unwrapped_layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+                .collect_vec();
+            assert_eq!(painted, indices.iter().copied().sorted().collect_vec());
+            for (index, direction) in [
+                (0, WritingDirection::LeftToRight),
+                (1, WritingDirection::RightToLeft),
+                (2, WritingDirection::RightToLeft),
+                (3, WritingDirection::LeftToRight),
+            ] {
+                assert_eq!(layout.run_direction_for_index(index), Some(direction));
+            }
+        }
+    }
+
+    #[test]
+    fn row_directions_use_the_first_font_of_a_split_cluster() {
+        let line = LineLayout {
+            len: 4,
+            width: px(40.),
+            runs: vec![
+                ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: ShapedGlyphs::from_vec(vec![glyph_at(0., 0), glyph_at(10., 3)]),
+                },
+                ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: ShapedGlyphs::from_vec(vec![
+                        glyph_at(10., 3),
+                        glyph_at(20., 2),
+                        glyph_at(30., 1),
+                    ]),
+                },
+            ],
+            ..Default::default()
+        };
+        let layout = wrapped(line, "abcd", px(10.), None);
+        assert_eq!(layout.source_breaks().collect_vec(), [1, 2, 3]);
+        let last = layout
+            .unwrapped_layout
+            .runs
+            .iter()
+            .filter(|run| run.glyphs[0].index == 3)
+            .map(|run| (run.font_id, run.glyphs.order))
+            .collect_vec();
+        assert_eq!(
+            last,
+            [
+                (FontId(0), GlyphIndexOrder::Ascending),
+                (FontId(1), GlyphIndexOrder::Ascending)
+            ]
+        );
+    }
+
+    #[test]
     fn reordering_keeps_the_offset_of_a_mark_across_font_runs() {
         let run = |font_id, glyphs| ShapedRun {
             font_id: FontId(font_id),
