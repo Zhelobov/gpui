@@ -1,0 +1,76 @@
+name: Measure Metal custom shader work on windows using the same Loom gradient
+on:
+  push:
+    branches: [checks/metal-gradient-control]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            flags="--features gpui_renderer_metal/runtime_shaders"
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+
+      - name: Use the pinned Loom gradient source for the test only
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/TelegramMessenger/Loom/62d65d5cec063067e3388038e257c941195d0890/Devkit/gpui/src/v2/paint/gpu.rs' -o "$RUNNER_TEMP/loom.rs"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,hashlib
+          data=Path(os.environ['RUNNER_TEMP']+'/loom.rs').read_bytes()
+          assert hashlib.sha256(data).hexdigest()=='0583016fcbdcd553d564d88f9c41617ac50a3c7b5b8644677d245370f337809f'
+          lines=data.decode().split('const SOURCE: &str = r#"',1)[1].split('"#;',1)[0].splitlines()
+          shader=''.join(i.strip()+'\n' for i in lines if i.strip() and not i.strip().startswith('//'))
+          print('Loom shader chars',len(shader))
+          Path('startup/gradient.metal').write_text(shader)
+          PY
+      - name: Build the instrumented headless renderer
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_metal/src/metal_renderer/custom.rs
+          cat startup/measure.rs >> "$src"
+          cargo build --manifest-path startup/Cargo.toml --locked --release $FLAGS
+          git restore --worktree -- "$src"
+      - name: Compare one and several renderers and check their first frame
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import subprocess,os
+          for n in [1,2,4,8,2,4,8]:
+              cp=subprocess.run(['startup/target/release/renderer-startup',str(n),os.environ['RUNNER_TEMP']+'/frame'],text=True,capture_output=True,timeout=140)
+              if cp.returncode:print(cp.stderr[-1200:]);cp.check_returncode()
+              print(next(l for l in cp.stdout.splitlines() if l.startswith('program ')))
+          PY
