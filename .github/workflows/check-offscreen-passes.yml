@@ -1,0 +1,71 @@
+name: Check live Metal instance buffers for mixed offscreen passes
+on:
+  push:
+    branches: [checks/metal-offscreen-memory]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the renderer and check the isolated driver
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()!.name)'
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          flags=""
+          if ! xcrun metal --version; then
+            flags="--features gpui_renderer_metal/runtime_shaders"
+          fi
+          echo "FLAGS=$flags" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml $flags -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          git rev-parse HEAD
+      - name: Track live buffers before the main submission and lengths after completion
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat startup/measure.rs >> crates/gpui_renderer_metal/src/metal_renderer.rs
+          cargo build --manifest-path startup/Cargo.toml --locked --release $FLAGS
+          cp startup/target/release/renderer-startup "$RUNNER_TEMP/A"
+      - name: Check six workloads in release mode
+        run: |
+          python3 - <<'PY'
+          import math,os,re,statistics as st,subprocess
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          def measure(v,mode,count,n):
+              cmd=['/usr/bin/time','-l',str(root/v),mode,str(count),str(n)]
+              r=subprocess.run(cmd,text=True,capture_output=True,timeout=170)
+              if r.returncode:print(r.stderr[-1200:]);r.check_returncode()
+              peak=int(re.search(r'(\d+)\s+maximum resident set size',r.stderr)[1])
+              data=[list(map(int,l.split()[3:])) for l in r.stdout.splitlines() if l.startswith('passes ')]
+              assert len(data)==n
+              result=[int(st.median(col)) for col in zip(*data)]+[peak]
+              print('sample',v,mode,count,n,*result,flush=True)
+              return result
+          scenes=[('tiny',16),('mixed',16),('alternating',16),('mixed',64),('all',4),('tiny',1)]
+          for n in [1,4,24,24,24]:
+              for mode,c in scenes:measure('A',mode,c,n)
+          PY
