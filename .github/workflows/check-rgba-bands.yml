@@ -1,0 +1,96 @@
+name: Check large image upload cost and buffer reuse
+on:
+  push:
+    branches: [checks/rgba-upload-band]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Build each renderer against the same scroll workload
+        run: |
+          set -euo pipefail
+          src=crates/gpui_renderer_wgpu/src/wgpu_atlas.rs
+          git show fd22e6aacf746bf459386d3bdc4667d5a015cb6d:$src > "$src"
+          for version in A B; do
+            if [[ "$version" == B ]]; then git restore --worktree -- "$src"; fi
+            sha256sum "$src" crates/gpui_renderer_wgpu/benches/atlas_churn.rs crates/gpui_platform/benches/atlas_upload.rs
+            for bench in atlas_churn; do
+              crate=gpui_renderer_wgpu
+              cargo bench --locked -p "$crate" --features bench-support --bench "$bench" --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build"
+              binary=$(jq -r --arg name "$bench" 'select(.target.name==$name and .executable!=null) | .executable' "$RUNNER_TEMP/build")
+              cp "$binary" "$RUNNER_TEMP/$version-$bench"
+              sha256sum "$RUNNER_TEMP/$version-$bench"
+            done
+          done
+          git diff --exit-code
+          if cmp -s "$RUNNER_TEMP/A-atlas_churn" "$RUNNER_TEMP/B-atlas_churn"; then exit 1; fi
+      - name: Smoke and pilot large uploads
+        run: |
+          set -euo pipefail
+          for version in A B; do
+            for pass in smoke pilot; do
+              for kind in --large-image --large-bgra --packed-rgba; do
+                timeout -k 5s 240s "$RUNNER_TEMP/$version-atlas_churn" "$kind"
+              done
+            done
+          done
+      - name: Alternate controls and candidates in fresh processes
+        run: |
+          set -euo pipefail
+          for index in {1..12}; do
+            if ((index % 2)); then order="A B"; else order="B A"; fi
+            for v in $order; do
+              for kind in --large-image --large-bgra; do
+                echo "large pair $index version $v flag $kind"
+                /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$v-atlas_churn" "$kind"
+              done
+              if (( index <= 4 )); then
+                echo "packed pair $index version $v"
+                /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 240s "$RUNNER_TEMP/$v-atlas_churn" --packed-rgba
+              fi
+            done
+          done
+      - name: Check conversions and upload limits under Vulkan
+        run: cargo test --locked --release -p gpui_renderer_wgpu --lib atlas -- --test-threads=1
+      - name: Check that the short final band test rejects replacing the scratch buffer
+        run: |
+          src=crates/gpui_renderer_wgpu/src/wgpu_atlas.rs
+          sed -i '/^    rgba.clear();$/d;s/^    rgba.extend(rgba_pixels(bytes));$/    *rgba = rgba_pixels(bytes).collect();/' "$src"
+          git diff -- "$src"
+          if cargo test --locked --release -p gpui_renderer_wgpu --lib rgba_upload_reuses_the_buffer > "$RUNNER_TEMP/negative" 2>&1; then exit 1; fi
+          grep -F 'rgba_upload_reuses_the_buffer_for_a_short_final_band ... FAILED' "$RUNNER_TEMP/negative"
+          git restore --worktree -- "$src"
