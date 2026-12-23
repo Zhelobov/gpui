@@ -1,0 +1,138 @@
+name: Verify rounded panels on WGPU and compare nested group draws
+on:
+  push:
+    branches: [checks/rounded-cover-wgpu]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/startup/target
+      FLAGS: ''
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          cp Cargo.lock startup/Cargo.lock
+          cargo tree --manifest-path startup/Cargo.toml -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep -F 'feature "test-support"' "$RUNNER_TEMP/graph"; then exit 1; fi
+          grep -F 'feature "bench-support"' "$RUNNER_TEMP/graph" | head -5 || true
+          vulkaninfo --summary | grep -E 'deviceName|driverInfo' || true
+      - name: Build both versions from the same sources except scene culling
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene.rs
+          git log --oneline -3
+          git restore --source=HEAD~2 --worktree -- "$src"
+          for v in A B; do
+            if [[ "$v" == B ]];then git restore --worktree -- "$src";fi
+            shasum -a 256 "$src" startup/src/main.rs
+            cargo build --manifest-path startup/Cargo.toml --release --locked $FLAGS
+            cp startup/target/release/panel-check "$RUNNER_TEMP/$v"
+          done
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1;fi
+          git diff --exit-code
+      - name: Compare all 32 frames with the same renderer
+        run: |
+          python3 - <<'PY'
+          import os,subprocess,pathlib,filecmp
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          for v in 'AB':
+              path=root/('output'+v)
+              path.mkdir()
+              subprocess.run([root/v,'pixels'],check=True,cwd=path,timeout=195)
+          names=sorted(p.name for p in (root/'outputA').glob('*.bgra'))
+          assert len(names)==32
+          for name in names:
+              a,b=(root/('output'+v)/name for v in 'AB')
+              assert a.stat().st_size==b.stat().st_size==1920*1080*4
+              if not filecmp.cmp(a,b,shallow=False):
+                  delta=max(abs(x-y) for x,y in zip(a.read_bytes(),b.read_bytes()))
+                  print(name,'max channel delta',delta)
+                  assert delta<=1
+          print('exact frames',sum(filecmp.cmp(root/'outputA'/name,root/'outputB'/name,shallow=False) for name in names))
+          PY
+      - name: Compare CPU, GPU time and fragment counts with six alternating pairs
+        run: |
+          python3 - <<'PY'
+          import math,os,re,statistics as st,subprocess,sys
+          root=os.environ['RUNNER_TEMP']
+          darwin=sys.platform=='darwin'
+          def run(v,n):
+              cmd=['/usr/bin/time']+(['-l'] if darwin else ['-f','%M maximum resident set size'])
+              r=subprocess.run(cmd+[os.path.join(root,v),str(n)],text=True,capture_output=True,timeout=220)
+              if r.returncode: print(r.stderr[-2500:]);r.check_returncode()
+              peak=int(re.search(r'(\d+)\s+maximum resident set size',r.stderr)[1])/(2**20 if darwin else 1024)
+              data={'peak RSS MiB':peak}
+              for name in ['rounded','glass','flat']:
+                  rows=[list(map(int,l.split()[2:])) for l in r.stdout.splitlines() if l.startswith('data '+name+' ')]
+                  assert len(rows)==n
+                  for i,(tag,col) in enumerate(zip(['scene','submit + wait','gpu','fragments','culled','batches','primitives'],zip(*rows))):
+                      scale=1000 if i<3 else 1
+                      data[name+' '+tag]=st.median(col)/scale
+                      if i<3:data[name+' '+tag+' p95']=sorted(col)[math.ceil(.95*n)-1]/scale
+                  if name=='glass':assert all(row[4]==0 for row in rows)
+                  if name=='rounded':assert all((row[4]==0)==(v=='A') for row in rows)
+              print(v,n,*(round(x,3) for x in data.values()),flush=True)
+              return data
+          for n in [2,6]:
+              for v in 'AB':run(v,n)
+          data={'A':[],'B':[]}
+          for i in range(6):
+              for v in ('AB' if i%2==0 else 'BA'):data[v].append(run(v,32))
+          for k in data['A'][0]:
+              a,b=([r[k] for r in data[v]] for v in 'AB')
+              x,y=map(st.median,[a,b])
+              print('compare',k,round(x,3),round(y,3),round((y/x-1)*100,2) if x else 'n/a','wins',sum(aa>bb for aa,bb in zip(a,b)))
+          PY
+      - name: Check that the old culling path fails the new test
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          p=Path('crates/gpui/src/scene.rs')
+          base=subprocess.check_output(['git','show','HEAD~2:'+str(p)],text=True)
+          s=p.read_text()
+          pos='#[cfg(test)]\nmod tests {'
+          p.write_text(base[:base.index(pos)]+s[s.index(pos):])
+          PY
+          if cargo test --release --locked -p gpui --lib rounded_panels_cull_only > "$RUNNER_TEMP/red" 2>&1; then exit 1; fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'rounded_panels_cull_only_their_clipped_opaque_interior ... FAILED' "$RUNNER_TEMP/red"
+          git restore --worktree -- "$src"
+          git diff --exit-code
+      - name: Run all GPUI and WGPU library tests
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui/src/scene.rs
+          cargo test --release --locked -p gpui --lib -- --test-threads=1
+          cargo test --release --locked -p gpui_renderer_wgpu --lib -- --test-threads=1
