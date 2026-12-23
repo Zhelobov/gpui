@@ -583,21 +583,30 @@ impl WgpuAtlasTextures {
             .iter()
             .flatten()
             .filter(|texture| !texture.dedicated && texture.is_image == is_image);
-        if !is_image && pages.next().is_none() {
+        let first = pages.next();
+        if !is_image && first.is_none() {
             return INITIAL_NON_IMAGE_ATLAS_SIZE;
         }
-        let half_width = DEFAULT_ATLAS_SIZE.width.0 / 2;
-        if is_image
-            && tile_width.0 >= 16
-            && half_width % tile_width.0 == 0
-            && pages.nth(1).is_none()
-        {
-            return Size {
-                width: DevicePixels(half_width),
-                ..DEFAULT_ATLAS_SIZE
-            };
+        if !is_image || tile_width.0 < 16 || pages.next().is_some() {
+            return DEFAULT_ATLAS_SIZE;
         }
-        DEFAULT_ATLAS_SIZE
+        let half_width = DEFAULT_ATLAS_SIZE.width.0 / 2;
+        let quarter_width = half_width / 2;
+        let width = match tile_width.0 {
+            width if half_width % width == 0 => half_width,
+            16..=48 => {
+                if first.is_some_and(|page| page.texture.width() == quarter_width as u32) {
+                    3 * quarter_width
+                } else {
+                    quarter_width
+                }
+            }
+            _ => return DEFAULT_ATLAS_SIZE,
+        };
+        Size {
+            width: DevicePixels(width),
+            ..DEFAULT_ATLAS_SIZE
+        }
     }
 
     fn push_texture(
@@ -1634,6 +1643,50 @@ mod tests {
         assert_eq!(atlas.memory_stats().image_bytes, 0);
         insert(512)?;
         assert_eq!(atlas.memory_stats().image_bytes, half_page);
+        Ok(())
+    }
+
+    #[test]
+    fn small_avatar_pages_keep_the_capacity_of_a_full_page() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        for (side, first_page, full_page) in [(40, 125, 525), (48, 105, 441)] {
+            let atlas = WgpuAtlas::new(
+                device.clone(),
+                queue.clone(),
+                wgpu::TextureFormat::Bgra8Unorm,
+            );
+            let size = gpui::size(DevicePixels(side), DevicePixels(side));
+            let pixels = vec![0x7f; (side * side * 4) as usize];
+            let key = |id| {
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(id),
+                    frame_index: 0,
+                })
+            };
+            let insert = |id| {
+                atlas
+                    .get_or_insert_with(key(id), &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                    .context("missing avatar")
+            };
+            for id in 0..first_page {
+                insert(id)?;
+            }
+            assert_eq!(atlas.memory_stats().image_bytes, 1024 * 1024);
+            for id in first_page..full_page {
+                insert(id)?;
+            }
+            assert_eq!(atlas.memory_stats().image_bytes, 4 * 1024 * 1024);
+            assert_eq!(atlas.memory_stats().live_textures, 2);
+            atlas.before_frame();
+            for id in 0..first_page {
+                atlas.remove(&key(id));
+            }
+            assert_eq!(atlas.memory_stats().image_bytes, 3 * 1024 * 1024);
+            insert(full_page)?;
+            assert_eq!(atlas.memory_stats().image_bytes, 4 * 1024 * 1024);
+            atlas.remove_where(&mut |_| true);
+            assert_eq!(atlas.memory_stats().image_bytes, 0);
+        }
         Ok(())
     }
 

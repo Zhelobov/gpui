@@ -11,7 +11,6 @@ use std::{borrow::Cow, sync::Arc, time::Instant};
 const SPRITES: usize = 10_000;
 const WINDOW: usize = 100;
 const PASSES: usize = 5;
-const SIDE: i32 = 64;
 
 fn main() {
     let (adapter_name, device, queue) = gpui::block_on(async {
@@ -69,11 +68,17 @@ fn main() {
         wgpu::TextureFormat::Bgra8Unorm
     };
     println!("packed atlas: {format:?}");
+    let side = if std::env::args().any(|arg| arg == "--small-avatars") {
+        48
+    } else {
+        64
+    };
+    println!("image size: {side}x{side}");
 
     // A full window per frame is a fling; eight sprites per frame is a slow scroll.
     for step in [WINDOW, 8] {
         for glyph_interval in [None, Some(8), Some(1)] {
-            run(step, glyph_interval, &device, &queue, format);
+            run(step, glyph_interval, &device, &queue, format, side);
         }
     }
 }
@@ -84,13 +89,14 @@ fn run(
     device: &Arc<wgpu::Device>,
     queue: &Arc<wgpu::Queue>,
     format: wgpu::TextureFormat,
+    side: i32,
 ) {
     let atlas = WgpuAtlas::new(device.clone(), queue.clone(), format);
     let size = Size {
-        width: DevicePixels(SIDE),
-        height: DevicePixels(SIDE),
+        width: DevicePixels(side),
+        height: DevicePixels(side),
     };
-    let pixels = vec![0x7f; (SIDE * SIDE * 4) as usize];
+    let pixels = vec![0x7f; (side * side * 4) as usize];
     let key = |sprite: usize| {
         AtlasKey::Image(RenderImageParams {
             image_id: ImageId(sprite),
