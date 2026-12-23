@@ -1,0 +1,59 @@
+name: Compare frame damage histories and Direct3D readback
+on:
+  push:
+    branches: [checks/primitive-regions-windows]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Identify the runner
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+          Get-CimInstance Win32_VideoController | Select-Object Name
+          git log --oneline -3
+      - name: Compare all returned damage regions for four swap chain lengths
+        shell: bash
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/scene/damage.rs
+          for v in A B; do
+            git restore --worktree -- "$src"
+            if [[ "$v" == A ]];then git restore --source HEAD~2 --worktree -- "$src";fi
+            python -X utf8 - <<'PY'
+          from pathlib import Path
+          file=Path('crates/gpui/src/scene/damage.rs')
+          src=file.read_text()
+          key='    #[test]\n    fn damage_covers_where_a_primitive_was_and_is()'
+          assert src.count(key)==1
+          file.write_text(src.replace(key,Path('capture.rs').read_text()+'\n'+key))
+          PY
+            export DAMAGE_OUTPUT="$RUNNER_TEMP/regions-$v"
+            cargo test --release --locked -p gpui --lib capture_frame_damage_changes
+            test -f "$DAMAGE_OUTPUT"
+            wc -l "$DAMAGE_OUTPUT"
+          done
+          git restore --worktree -- "$src"
+          cmp "$RUNNER_TEMP/regions-A" "$RUNNER_TEMP/regions-B"
+          sha256sum "$RUNNER_TEMP/regions-"*
+      - name: Test full and partial Direct3D redraws and frame damage
+        run: |
+          cargo test --release --locked -p gpui_renderer_d3d11 --lib -- --test-threads=1
+          if ($LASTEXITCODE) {throw 'Direct3D tests failed'}
+          cargo test --release --locked -p gpui --lib scene::damage::tests:: -- --test-threads=1
