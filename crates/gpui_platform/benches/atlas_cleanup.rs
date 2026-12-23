@@ -93,6 +93,43 @@ fn scroll_one_page(count: &usize, cx: &mut BenchAppContext) {
     });
 }
 
+#[gpui::bench(inputs = [0usize, 1, 100, 1_000], input_name = "dropped", group = "atlas_pinned_updates")]
+fn updates_with_painted_tiles(dropped: &usize, cx: &mut BenchAppContext) {
+    let count = if *dropped == 100 { 100 } else { 1_000 };
+    let mut images = (0..count)
+        .map(|index| {
+            let pixels = [index as u8, (index >> 8) as u8, 0, 255].repeat(64 * 64);
+            let frame = ImageFrame::from_bgra(64, 64, pixels, Duration::ZERO).unwrap();
+            Arc::new(RenderImage::from_frames([frame]))
+        })
+        .collect::<Vec<_>>();
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(640.), px((count / 10 * 64) as f32)));
+    show_page(&images, &mut window, cx);
+    let first = Arc::downgrade(&images[0]);
+    window.update(|window, cx| {
+        let page = window.root::<ImagePage>().unwrap().unwrap();
+        page.update(cx, |page, _| page.0 = Rc::from([]));
+    });
+    images.drain(..*dropped);
+    assert_eq!(first.strong_count() == 0, *dropped != 0);
+    cx.bench_iter(|cx| {
+        for _ in 0..10 {
+            cx.update(|_| ());
+        }
+    });
+    window.update(|window, _| {
+        assert_eq!(
+            window
+                .rendered_scene()
+                .primitive_counts()
+                .polychrome_sprites,
+            count
+        );
+    });
+    black_box(&images);
+}
+
 gpui::bench_group! {
     name = benches;
     config = criterion::Criterion::default()
@@ -100,6 +137,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(400))
         .measurement_time(Duration::from_secs(1))
         .without_plots();
-    targets = updates_after_scroll, redraw_after_scroll, scroll_one_page
+    targets = updates_with_painted_tiles, updates_after_scroll, redraw_after_scroll, scroll_one_page
 }
 gpui::bench_main!(benches);
