@@ -368,10 +368,26 @@ impl WindowImageAtlasCache {
         if !self.owners.any_dropped() {
             return;
         }
+        const DIRECT_LOOKUPS: usize = 8;
+        let mut remaining = DIRECT_LOOKUPS;
+        let mut pinned = None;
         self.retain_tiles(sprite_atlas, |key, _, owners| {
-            !owners.is_dropped(*key)
-                || rendered_painted.contains(key)
-                || records.contains_painted_image(*key)
+            if !owners.is_dropped(*key) {
+                return true;
+            }
+            if remaining > 0 {
+                remaining -= 1;
+                return rendered_painted.contains(key) || records.contains_painted_image(*key);
+            }
+            pinned
+                .get_or_insert_with(|| {
+                    rendered_painted
+                        .iter()
+                        .copied()
+                        .chain(records.painted_image_keys())
+                        .collect::<FxHashSet<_>>()
+                })
+                .contains(key)
         });
     }
 
@@ -1786,6 +1802,45 @@ mod tests {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
         });
+    }
+
+    #[test]
+    fn dropping_a_page_keeps_tiles_in_either_paint_list_until_both_let_go() {
+        let atlas = FixedTextureBytesAtlas::new(4096);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let mut records = super::FrameRecords::default();
+        let images = (0..96)
+            .map(|_| make_test_render_image(1, 8, 8))
+            .collect::<Vec<_>>();
+        let mut painted = Vec::new();
+        for (i, image) in images.iter().enumerate() {
+            let key = atlas.record(&mut cache, image, 0);
+            if i % 2 == 0 {
+                painted.push(key);
+            }
+            if i % 3 == 0 {
+                records.push_painted_image(key);
+            }
+        }
+        let live = images[95].clone();
+        drop(images);
+        for _ in 0..2 {
+            cache.reap_dropped_images(&atlas, &painted, &records);
+            assert_eq!(cache.resident_tiles.len(), 65);
+            assert_eq!(atlas.keys.borrow().len(), 65);
+        }
+        cache.reap_dropped_images(&atlas, &[], &records);
+        assert_eq!(cache.resident_tiles.len(), 33);
+        cache.reap_dropped_images(&atlas, &[], &super::FrameRecords::default());
+        assert_eq!(cache.resident_tiles.len(), 1);
+        assert_eq!(
+            cache.resident_tiles.keys().next().unwrap().image_id(),
+            live.id
+        );
+        drop(live);
+        cache.reap_dropped_images(&atlas, &[], &super::FrameRecords::default());
+        assert!(atlas.keys.borrow().is_empty());
+        assert!(cache.owners.entries.is_empty());
     }
 
     #[test]
