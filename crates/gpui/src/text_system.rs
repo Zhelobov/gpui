@@ -999,8 +999,11 @@ impl WindowTextSystem {
         if let [run] = runs
             && run.len == text.len()
             && !text.is_empty()
-            && !text.contains('\n')
         {
+            if let Some((first, rest)) = text.split_once('\n') {
+                return Ok(self
+                    .shape_single_run_lines(first, rest, run, font_size, wrap_width, line_clamp));
+            }
             let layout = self.line_layout_cache.layout_wrapped_line(
                 &text,
                 font_size,
@@ -1123,6 +1126,52 @@ impl WindowTextSystem {
         self.font_runs_buffer.set(font_runs);
 
         Ok(lines)
+    }
+
+    fn shape_single_run_lines(
+        &self,
+        first: &str,
+        rest: &str,
+        run: &TextRun,
+        font_size: Pixels,
+        wrap_width: Option<Pixels>,
+        mut remaining: Option<usize>,
+    ) -> SmallVec<[WrappedLine; 1]> {
+        let mut lines = if remaining.is_none() {
+            SmallVec::with_capacity(2 + rest.matches('\n').count())
+        } else {
+            SmallVec::new()
+        };
+        for part in std::iter::once(first).chain(rest.split('\n')) {
+            let mut decoration_runs = SmallVec::new();
+            let font_run = if part.is_empty() {
+                None
+            } else {
+                decoration_runs.push(run.decoration(part.len()));
+                Some(FontRun {
+                    len: part.len(),
+                    font_id: self.resolve_font(&run.font),
+                })
+            };
+            let (layout, text) = self.line_layout_cache.layout_wrapped_line_and_text(
+                part,
+                font_size,
+                font_run.as_slice(),
+                wrap_width,
+                remaining,
+                SharedString::clone,
+            );
+            remaining = remaining.map(|rows| rows - layout.row_count());
+            lines.push(WrappedLine {
+                layout,
+                decoration_runs,
+                text,
+            });
+            if remaining == Some(0) {
+                break;
+            }
+        }
+        lines
     }
 
     // A short final line can follow a large one in the same frame.
@@ -2274,6 +2323,55 @@ mod window_font_cache_tests {
         shared.add_fonts(Vec::new()).unwrap();
         assert_eq!(window.resolve_font(&primary), FontId(2));
         assert_eq!(window.resolve_font(&primary), FontId(2));
+    }
+
+    #[test]
+    fn hard_lines_keep_empty_rows_and_utf8_decoration_lengths() {
+        let window =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let parts = ["", "café", "שלום", "", "🚀", "نص", "x\r", "中文", ""];
+        let text = SharedString::from(parts.join("\n"));
+        let run = TextRun {
+            len: text.len(),
+            color: crate::white(),
+            background_color: Some(crate::black()),
+            ..Default::default()
+        };
+        let shape = |limit| {
+            window
+                .shape_text(
+                    text.clone(),
+                    px(14.),
+                    std::slice::from_ref(&run),
+                    None,
+                    limit,
+                )
+                .unwrap()
+        };
+        let first = shape(None);
+        assert_eq!(first.len(), parts.len());
+        for (line, part) in first.iter().zip(parts) {
+            assert_eq!(line.text.as_ref(), part);
+            if part.is_empty() {
+                assert!(line.decoration_runs.is_empty());
+            } else {
+                assert_eq!(line.decoration_runs.len(), 1);
+                let decoration = &line.decoration_runs[0];
+                assert_eq!(decoration.len as usize, part.len());
+                assert_eq!(decoration.color, run.color);
+                assert_eq!(decoration.background_color, run.background_color);
+            }
+        }
+        let again = shape(None);
+        for (a, b) in first.iter().zip(&again) {
+            assert!(Arc::ptr_eq(&a.layout, &b.layout));
+        }
+        for limit in 0..=parts.len() + 1 {
+            let lines = shape(Some(limit));
+            let actual: Vec<&str> = lines.iter().map(|line| line.text.as_ref()).collect();
+            assert_eq!(actual, parts[..limit.min(parts.len())]);
+        }
+        assert_eq!(first.capacity(), parts.len());
     }
 
     #[test]
