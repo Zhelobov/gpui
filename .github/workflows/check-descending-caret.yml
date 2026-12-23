@@ -1,0 +1,67 @@
+name: Check single-line RTL caret movement
+on:
+  push:
+    branches: [checks/descending-caret]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, macos-26-intel]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+      - name: Identify the target and toolchain
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then sw_vers; fi
+          uname -sm
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          git rev-parse HEAD
+      - name: Check line layout on single and wrapped rows
+        shell: bash
+        run: |
+          opts=()
+          if [[ "$RUNNER_OS" == macOS ]]; then opts=(--features gpui_platform/runtime_shaders); fi
+          cargo test --locked -p gpui "${opts[@]}" --lib -- text_system::line_layout::tests --test-threads=1
+      - name: Check the real text backend
+        shell: bash
+        run: |
+          features=test-support
+          if [[ "$RUNNER_OS" == macOS ]]; then features=test-support,runtime_shaders; fi
+          cargo test --locked -p gpui_platform --features "$features" --test text_system -- --test-threads=1
+      - name: Verify the benchmark on real Hebrew text
+        shell: bash
+        run: |
+          features=bench-support
+          if [[ "$RUNNER_OS" == macOS ]]; then features=bench-support,runtime_shaders; fi
+          cargo tree --locked -p gpui_platform --features "$features" -e normal,build,dev,features > "$RUNNER_TEMP/graph"
+          if grep test-support "$RUNNER_TEMP/graph"; then exit 1; fi
+          cargo bench --locked --profile dev -p gpui_platform --features "$features" --bench line_layout --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/rust"
+          python3 - <<'PY'
+          import json, os, subprocess
+          path=os.environ['RUNNER_TEMP']+'/rust'
+          bins=[v['executable'] for v in map(json.loads,open(path)) if v.get('executable') and v.get('target',{}).get('name')=='line_layout']
+          assert len(bins)==1
+          subprocess.run([bins[0],'--test','(visual|rtl)_caret'],timeout=150,check=True)
+          PY
+      - name: Check that the end-offset regression is detected
+        if: runner.os == 'Linux'
+        run: |
+          file=crates/gpui/src/text_system/line_layout.rs
+          sed -i '/fn can_step_descending_caret/,/^    }$/s/first.index < self.len/first.index <= self.len/' "$file"
+          if cargo test --locked -p gpui --lib rtl_visual_step_skips_a_glyph_at_the_end_offset -- --test-threads=1 > "$RUNNER_TEMP/negative.log" 2>&1; then exit 1; fi
+          grep -F 'rtl_visual_step_skips_a_glyph_at_the_end_offset ... FAILED' "$RUNNER_TEMP/negative.log"
+          grep -A2 'assertion .* failed' "$RUNNER_TEMP/negative.log"
