@@ -1,0 +1,116 @@
+name: Measure atlas damage when replacing dedicated textures in a busy grid
+on:
+  push:
+    branches: [checks/compare-replaced-pages]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'Zhelobov/gpui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_BENCH_LTO: 'off'
+      CARGO_PROFILE_BENCH_DEBUG: '0'
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: ./.github/actions/linux-deps
+      - name: Identify the runner and verify feature isolation
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc --version
+          uname -srmo
+          lscpu | grep 'Model name'
+          git log --oneline -3
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          for crate in gpui_renderer_wgpu gpui_platform; do
+            cargo tree --locked -p "$crate" --features bench-support -e normal,build,dev,features > "$RUNNER_TEMP/features"
+            if grep 'feature "test-support"' "$RUNNER_TEMP/features"; then exit 1; fi
+          done
+      - name: Build identical release comparisons and verify original behavior
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/atlas.rs
+          git restore --source=HEAD~2 --worktree -- "$src"
+          for v in A B; do
+            if [[ "$v" == B ]]; then git restore --worktree -- "$src"; fi
+            sha256sum "$src" crates/gpui_renderer_wgpu/benches/atlas_churn.rs
+            cargo bench --locked -p gpui_renderer_wgpu --features bench-support --bench atlas_churn --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/compile"
+            bin=$(jq -r 'select(.target.name=="atlas_churn" and .executable!=null)|.executable' "$RUNNER_TEMP/compile")
+            cp "$bin" "$RUNNER_TEMP/$v"
+          done
+          git diff --exit-code
+          if cmp -s "$RUNNER_TEMP/A" "$RUNNER_TEMP/B"; then exit 1; fi
+      - name: Smoke and quick comparisons
+        run: |
+          set -euo pipefail
+          for n in 2 6; do
+            for v in A B; do
+              for count in one line forty limit beyond; do
+                timeout -k 5s 170s "$RUNNER_TEMP/$v" --sprite-motion "$n" "$count"
+              done
+            done
+          done
+      - name: Compare all 40 frames in every scene against full redraw
+        run: |
+          set -euo pipefail
+          for v in A B; do
+            for style in one line forty limit beyond; do
+              ALL_PIXELS=1 timeout -k 5s 170s "$RUNNER_TEMP/$v" --sprite-motion 32 "$style"
+            done
+          done
+      - name: Compare repeated changes with final frame readback
+        run: |
+          set -euo pipefail
+          for i in {1..8}; do
+            if (( i % 2 )); then order="A B"; else order="B A"; fi
+            for v in $order; do
+              for count in one line forty limit beyond; do
+                echo "redraw pair $i version $v count $count"
+                /usr/bin/time -f 'max RSS %M KiB' timeout -k 5s 170s "$RUNNER_TEMP/$v" --sprite-motion 48 "$count"
+              done
+            done
+          done
+
+      - name: Check that distant replacements fall back to a full frame on the old code
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          src=crates/gpui/src/atlas.rs
+          git show "HEAD~2:$src" > "$RUNNER_TEMP/old.rs"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          file=Path('crates/gpui/src/atlas.rs')
+          src=file.read_text()
+          tests='#[cfg(test)]\nmod tests {'
+          old=Path(os.environ['RUNNER_TEMP']+'/old.rs').read_text()
+          assert src.count(tests)==old.count(tests)==1
+          file.write_text(old[:old.index(tests)]+src[src.index(tests):])
+          PY
+          if cargo test --release --locked -p gpui --lib atlas::tests:: > "$RUNNER_TEMP/red" 2>&1;then exit 1;fi
+          tail -32 "$RUNNER_TEMP/red"
+          grep 'replacements_of_released_textures_stay_local_at_the_limit ... FAILED' "$RUNNER_TEMP/red"
+
+          git restore --worktree -- "$src"
+      - name: Run both test suites without measurement code
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git restore --worktree -- crates/gpui/src/atlas.rs
+          git restore --source=HEAD~ --worktree -- crates/gpui_renderer_wgpu/benches/atlas_churn.rs crates/gpui_renderer_wgpu/src/wgpu_renderer/kept_frame.rs
+          cargo test --release --locked -p gpui --lib -- --test-threads=1
+          cargo test --release --locked -p gpui_renderer_wgpu --lib -- --test-threads=1
